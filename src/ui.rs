@@ -1,4 +1,7 @@
 mod formatting;
+mod markdown;
+
+pub(crate) use markdown::install as install_live_markdown;
 mod icons;
 
 pub(crate) use formatting::install as install_formatting;

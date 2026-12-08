@@ -1271,6 +1271,16 @@ fn build_ui(app: &gtk::Application) {
         });
     }
 
+    {
+        let weak = Rc::downgrade(&editor);
+
+        ui::install_live_markdown(&view, move || {
+            if let Some(editor) = weak.upgrade() {
+                editor.ink.refresh_after_layout();
+            }
+        });
+    }
+
     window.present();
     editor.restore_workspace(&preferences);
     editor.offer_recovery(false);
