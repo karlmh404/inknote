@@ -1,5 +1,8 @@
+mod touch;
+
 use gtk::cairo;
 use gtk::prelude::*;
+use touch::TouchInput;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -51,6 +54,7 @@ pub struct InkLayer {
     page: gtk::Box,
     canvas: gtk::DrawingArea,
     ink: Rc<RefCell<Ink>>,
+    touch: TouchInput,
 }
 
 impl InkLayer {
@@ -171,9 +175,17 @@ impl InkLayer {
             });
         }
 
+        drag.set_propagation_phase(gtk::PropagationPhase::Bubble);
         canvas.add_controller(drag);
 
-        Self { page, canvas, ink }
+        let touch = TouchInput::new(&canvas, &adjustment, &ink);
+
+        Self {
+            page,
+            canvas,
+            ink,
+            touch,
+        }
     }
 
     pub fn widget(&self) -> &gtk::Box {
@@ -184,6 +196,7 @@ impl InkLayer {
         self.canvas.set_can_target(enabled);
 
         if !enabled {
+            self.touch.reset();
             self.ink.borrow_mut().cancel();
             self.canvas.queue_draw();
         }
@@ -195,6 +208,7 @@ impl InkLayer {
     }
 
     pub fn clear(&self) {
+        self.touch.reset();
         *self.ink.borrow_mut() = Ink::default();
         self.canvas.queue_draw();
     }
