@@ -1,3 +1,5 @@
+mod rename;
+
 use gtk::prelude::*;
 
 use std::cell::RefCell;
@@ -98,6 +100,8 @@ pub(crate) struct Notebook {
     up: gtk::Button,
     folder_name: gtk::Entry,
     folder_popup: gtk::Popover,
+    rename_name: gtk::Entry,
+    rename_popup: gtk::Popover,
     root: RefCell<Option<PathBuf>>,
     folder: RefCell<Option<PathBuf>>,
     entries: Rc<RefCell<Vec<Entry>>>,
@@ -160,6 +164,33 @@ impl Notebook {
         new_folder.set_label("+ New folder");
         new_folder.set_popover(Some(&folder_popup));
 
+        let rename_name = gtk::Entry::new();
+        rename_name.set_placeholder_text(Some("New name"));
+
+        let rename_note = gtk::Button::with_label("Rename open note");
+        rename_note.set_action_name(Some("win.rename-note"));
+
+        let rename_folder = gtk::Button::with_label("Rename current folder");
+        rename_folder.set_action_name(Some("win.rename-folder"));
+
+        let rename_form = gtk::Box::new(gtk::Orientation::Vertical, 8);
+
+        rename_form.set_margin_top(12);
+        rename_form.set_margin_bottom(12);
+        rename_form.set_margin_start(12);
+        rename_form.set_margin_end(12);
+
+        rename_form.append(&rename_name);
+        rename_form.append(&rename_note);
+        rename_form.append(&rename_folder);
+
+        let rename_popup = gtk::Popover::new();
+        rename_popup.set_child(Some(&rename_form));
+
+        let rename_menu = gtk::MenuButton::new();
+        rename_menu.set_label("Rename");
+        rename_menu.set_popover(Some(&rename_popup));
+
         let refresh = gtk::Button::with_label("Refresh");
         refresh.set_action_name(Some("win.refresh-notebook"));
 
@@ -180,6 +211,7 @@ impl Notebook {
         panel.append(&up);
         panel.append(&new_note);
         panel.append(&new_folder);
+        panel.append(&rename_menu);
         panel.append(&refresh);
 
         panel.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
@@ -195,6 +227,8 @@ impl Notebook {
             up,
             folder_name,
             folder_popup,
+            rename_name,
+            rename_popup,
             root: RefCell::new(None),
             folder: RefCell::new(None),
             entries: Rc::new(RefCell::new(Vec::new())),
@@ -291,6 +325,58 @@ impl Notebook {
         self.refresh();
 
         Ok(())
+    }
+
+    pub(crate) fn rename_note(&self, source: &Path) -> io::Result<PathBuf> {
+        let root = self
+            .root
+            .borrow()
+            .clone()
+            .ok_or_else(|| io::Error::other("Open a notebook first"))?;
+
+        let folder = self
+            .folder()
+            .ok_or_else(|| io::Error::other("No folder selected"))?;
+
+        let folder = checked_folder(&root, &folder)?;
+
+        let target = rename::note(&folder, source, self.rename_name.text().as_str())?;
+
+        self.finish_rename();
+        self.refresh();
+
+        Ok(target)
+    }
+
+    pub(crate) fn rename_folder(&self) -> io::Result<PathBuf> {
+        let root = self
+            .root
+            .borrow()
+            .clone()
+            .ok_or_else(|| io::Error::other("Open a notebook first"))?;
+
+        let source = self
+            .folder()
+            .ok_or_else(|| io::Error::other("No folder selected"))?;
+
+        let source = checked_folder(&root, &source)?;
+
+        if source == root {
+            return Err(io::Error::other("The notebook root cannot be renamed here"));
+        }
+
+        let target = rename::folder(&source, self.rename_name.text().as_str())?;
+
+        self.show_folder(target.clone(), Vec::new());
+        self.finish_rename();
+        self.refresh();
+
+        Ok(target)
+    }
+
+    fn finish_rename(&self) {
+        self.rename_name.set_text("");
+        self.rename_popup.popdown();
     }
 
     pub(crate) fn refresh(&self) {

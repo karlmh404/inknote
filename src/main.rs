@@ -77,6 +77,57 @@ impl Editor {
         });
     }
 
+    fn rename(&self, folder: bool) {
+        if self.buffer.is_modified() || self.ink.is_modified() {
+            self.show_error(
+                "Unsaved changes",
+                "Save your note before renaming files or folders.",
+            );
+            return;
+        }
+
+        let current = self.path.borrow().clone();
+
+        let result = if folder {
+            let previous = self.notebook.folder();
+
+            let relative = match (&current, &previous) {
+                (Some(path), Some(previous)) => path
+                    .strip_prefix(previous)
+                    .map(Path::to_path_buf)
+                    .ok()
+                    .or_else(|| {
+                        let canonical = std::fs::canonicalize(path).ok()?;
+                        canonical.strip_prefix(previous).map(Path::to_path_buf).ok()
+                    }),
+                _ => None,
+            };
+
+            self.notebook
+                .rename_folder()
+                .map(|target| relative.map(|path| target.join(path)))
+        } else {
+            match current {
+                Some(path) => self.notebook.rename_note(&path).map(Some),
+                None => {
+                    self.show_error("No saved note", "Open or save a note before renaming it.");
+                    return;
+                }
+            }
+        };
+
+        match result {
+            Ok(Some(path)) => {
+                self.path.replace(Some(path));
+                self.update_title();
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.show_error("Cannot rename", &error.to_string());
+            }
+        }
+    }
+
     fn update_title(&self) {
         let name = self
             .path
@@ -537,6 +588,22 @@ fn build_ui(app: &gtk::Application) {
                     button.set_active(false);
                 }
             });
+        });
+    }
+
+    {
+        let editor = Rc::clone(&editor);
+
+        add_action(&window, "rename-note", move || {
+            editor.rename(false);
+        });
+    }
+
+    {
+        let editor = Rc::clone(&editor);
+
+        add_action(&window, "rename-folder", move || {
+            editor.rename(true);
         });
     }
 

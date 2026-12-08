@@ -31,7 +31,7 @@ pub(crate) struct LoadedNote {
     pub(crate) anchors: Option<Vec<AnchorRecord>>,
 }
 
-fn sidecar_path(path: &Path) -> PathBuf {
+pub(crate) fn sidecar_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(".ink.json");
     PathBuf::from(name)
