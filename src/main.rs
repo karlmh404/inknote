@@ -1,5 +1,6 @@
 mod document;
 mod ink;
+mod notebook;
 
 use ink::InkLayer;
 
@@ -17,9 +18,65 @@ struct Editor {
     path: RefCell<Option<PathBuf>>,
     window: glib::WeakRef<gtk::ApplicationWindow>,
     ink: InkLayer,
+    notebook: notebook::Notebook,
 }
 
 impl Editor {
+    fn new_note(&self) {
+        self.ink.clear();
+
+        self.buffer.begin_irreversible_action();
+        self.buffer.set_text("");
+        self.buffer.end_irreversible_action();
+
+        self.path.replace(None);
+        self.buffer.set_modified(false);
+
+        self.update_title();
+    }
+
+    fn choose_notebook(self: &Rc<Self>) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+
+        let dialog = gtk::FileDialog::builder()
+            .title("Open notebook folder")
+            .modal(true)
+            .build();
+
+        if let Some(folder) = self.notebook.folder() {
+            dialog.set_initial_folder(Some(&gio::File::for_path(folder)));
+        }
+
+        let editor = Rc::downgrade(self);
+
+        dialog.select_folder(Some(&window), gio::Cancellable::NONE, move |result| {
+            let Some(editor) = editor.upgrade() else {
+                return;
+            };
+
+            match result {
+                Ok(file) => {
+                    let Some(path) = file.path() else {
+                        editor.show_error("Unsupported location", "Choose a local folder.");
+                        return;
+                    };
+
+                    if let Err(error) = editor.notebook.set_folder(path) {
+                        editor.show_error("Cannot open notebook", &error.to_string());
+                    }
+                }
+
+                Err(error) if !dialog_cancelled(&error) => {
+                    editor.show_error("Folder selection failed", &error.to_string());
+                }
+
+                _ => {}
+            }
+        });
+    }
+
     fn update_title(&self) {
         let name = self
             .path
@@ -69,6 +126,7 @@ impl Editor {
         match ink::storage::save_note(path, text.as_str(), &strokes, &anchors) {
             Ok(()) => {
                 self.ink.mark_saved();
+                self.notebook.refresh();
                 self.path.replace(Some(path.to_path_buf()));
                 self.buffer.set_modified(false);
                 self.update_title();
@@ -100,6 +158,10 @@ impl Editor {
 
         if saving {
             dialog.set_initial_name(Some("Untitled.md"));
+
+            if let Some(folder) = self.notebook.folder() {
+                dialog.set_initial_folder(Some(&gio::File::for_path(folder)));
+            }
 
             if let Some(path) = self.path.borrow().as_ref() {
                 dialog.set_initial_file(Some(&gio::File::for_path(path)));
@@ -216,6 +278,17 @@ fn build_ui(app: &gtk::Application) {
 
     let ink = InkLayer::new(&scroll, &view);
 
+    let notebook = notebook::Notebook::new();
+
+    let layout = gtk::Paned::new(gtk::Orientation::Horizontal);
+
+    layout.set_start_child(Some(notebook.widget()));
+    layout.set_end_child(Some(ink.widget()));
+    layout.set_position(220);
+
+    layout.set_resize_start_child(false);
+    layout.set_shrink_start_child(false);
+
     let header = gtk::HeaderBar::new();
 
     let open_button = gtk::Button::with_label("Open");
@@ -269,7 +342,7 @@ fn build_ui(app: &gtk::Application) {
         .application(app)
         .default_width(800)
         .default_height(600)
-        .child(ink.widget())
+        .child(&layout)
         .build();
 
     window.set_titlebar(Some(&header));
@@ -279,6 +352,7 @@ fn build_ui(app: &gtk::Application) {
         path: RefCell::new(None),
         window: window.downgrade(),
         ink,
+        notebook,
     });
 
     {
@@ -431,6 +505,62 @@ fn build_ui(app: &gtk::Application) {
             glib::Propagation::Stop
         });
     }
+
+    {
+        let editor = Rc::clone(&editor);
+
+        add_action(&window, "notebook", move || {
+            editor.choose_notebook();
+        });
+    }
+
+    {
+        let editor = Rc::clone(&editor);
+
+        add_action(&window, "refresh-notebook", move || {
+            editor.notebook.refresh();
+        });
+    }
+
+    {
+        let editor = Rc::clone(&editor);
+        let draw_button = draw_button.downgrade();
+
+        add_action(&window, "new-note", move || {
+            let next = Rc::clone(&editor);
+            let draw_button = draw_button.clone();
+
+            editor.confirm_discard(move || {
+                next.new_note();
+
+                if let Some(button) = draw_button.upgrade() {
+                    button.set_active(false);
+                }
+            });
+        });
+    }
+
+    {
+        let weak = Rc::downgrade(&editor);
+
+        editor.notebook.connect_open(move |path| {
+            let Some(editor) = weak.upgrade() else {
+                return;
+            };
+
+            if editor.path.borrow().as_ref() == Some(&path) {
+                return;
+            }
+
+            let next = Rc::clone(&editor);
+
+            editor.confirm_discard(move || {
+                next.open_file(&path);
+            });
+        });
+    }
+
+    app.set_accels_for_action("win.new-note", &["<Control>n"]);
 
     app.set_accels_for_action("win.open", &["<Control>o"]);
     app.set_accels_for_action("win.save", &["<Control>s"]);
