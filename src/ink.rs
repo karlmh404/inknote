@@ -277,7 +277,16 @@ impl InkLayer {
         ink.modified || ink.active.is_some()
     }
 
-    pub fn strokes(&self) -> Vec<Stroke> {
+    pub fn snapshot(&self) -> (Vec<Stroke>, Vec<storage::AnchorRecord>) {
+        self.anchors.borrow_mut().sync(&self.ink.borrow().strokes);
+
+        let strokes = self.strokes();
+        let records = self.anchors.borrow().records();
+
+        (strokes, records)
+    }
+
+    fn strokes(&self) -> Vec<Stroke> {
         let offsets = self.anchors.borrow().offsets();
 
         self.ink
@@ -293,7 +302,7 @@ impl InkLayer {
             .collect()
     }
 
-    pub fn load(&self, strokes: Vec<Stroke>) {
+    pub fn load(&self, strokes: Vec<Stroke>, records: Option<Vec<storage::AnchorRecord>>) {
         self.anchors.borrow_mut().clear();
         self.touch.reset();
 
@@ -302,6 +311,10 @@ impl InkLayer {
             active: None,
             modified: false,
         };
+
+        if let Some(records) = records {
+            self.anchors.borrow_mut().restore(&records);
+        }
 
         self.canvas.queue_draw();
         self.changed.emit();

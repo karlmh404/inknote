@@ -42,11 +42,12 @@ impl Editor {
 
     fn open_file(&self, path: &Path) {
         match ink::storage::load_note(path) {
-            Ok((text, strokes)) => {
+            Ok(note) => {
+                let text = note.markdown;
                 self.buffer.begin_irreversible_action();
                 self.buffer.set_text(&text);
                 self.buffer.end_irreversible_action();
-                self.ink.load(strokes);
+                self.ink.load(note.strokes, note.anchors);
 
                 self.path.replace(Some(path.to_path_buf()));
                 self.buffer.set_modified(false);
@@ -63,9 +64,9 @@ impl Editor {
             .buffer
             .text(&self.buffer.start_iter(), &self.buffer.end_iter(), true);
 
-        let strokes = self.ink.strokes();
+        let (strokes, anchors) = self.ink.snapshot();
 
-        match ink::storage::save_note(path, text.as_str(), &strokes) {
+        match ink::storage::save_note(path, text.as_str(), &strokes, &anchors) {
             Ok(()) => {
                 self.ink.mark_saved();
                 self.path.replace(Some(path.to_path_buf()));

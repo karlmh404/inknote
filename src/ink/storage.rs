@@ -6,19 +6,62 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct AnchorRecord {
+    pub(crate) char_offset: i32,
+    pub(crate) reference_y: f64,
+}
 
 #[derive(Serialize, Deserialize)]
 struct InkFile {
     version: u32,
     markdown: String,
     strokes: Vec<Stroke>,
+
+    #[serde(default)]
+    anchors: Option<Vec<AnchorRecord>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct LoadedNote {
+    pub(crate) markdown: String,
+    pub(crate) strokes: Vec<Stroke>,
+    pub(crate) anchors: Option<Vec<AnchorRecord>>,
 }
 
 fn sidecar_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(".ink.json");
     PathBuf::from(name)
+}
+
+fn invalid_data(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn validate_anchors(
+    markdown: &str,
+    strokes: &[Stroke],
+    anchors: &[AnchorRecord],
+) -> io::Result<()> {
+    if strokes.len() != anchors.len() {
+        return Err(invalid_data("Anchor count does not match stroke count"));
+    }
+
+    let char_count = markdown.chars().count();
+
+    for anchor in anchors {
+        let valid_offset =
+            usize::try_from(anchor.char_offset).is_ok_and(|offset| offset <= char_count);
+
+        if !valid_offset || !anchor.reference_y.is_finite() {
+            return Err(invalid_data("Invalid anchor position"));
+        }
+    }
+
+    Ok(())
 }
 
 fn read_ink(path: &Path) -> io::Result<Option<InkFile>> {
@@ -33,11 +76,8 @@ fn read_ink(path: &Path) -> io::Result<Option<InkFile>> {
     let data: InkFile = serde_json::from_str(&content)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
 
-    if data.version != FORMAT_VERSION {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Unsupported ink format version",
-        ));
+    if !matches!(data.version, 1 | FORMAT_VERSION) {
+        return Err(invalid_data("Unsupported ink format version"));
     }
 
     if data.strokes.iter().any(|stroke| {
@@ -46,34 +86,58 @@ fn read_ink(path: &Path) -> io::Result<Option<InkFile>> {
                 .iter()
                 .any(|&(x, y)| !x.is_finite() || !y.is_finite())
     }) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Invalid stroke data",
-        ));
+        return Err(invalid_data("Invalid stroke data"));
+    }
+
+    if data.version == FORMAT_VERSION {
+        let anchors = data
+            .anchors
+            .as_deref()
+            .ok_or_else(|| invalid_data("Missing anchor data"))?;
+
+        validate_anchors(&data.markdown, &data.strokes, anchors)?;
     }
 
     Ok(Some(data))
 }
 
-pub(crate) fn load_note(path: &Path) -> io::Result<(String, Vec<Stroke>)> {
+pub(crate) fn load_note(path: &Path) -> io::Result<LoadedNote> {
     let markdown = document::load(path)?;
 
     let Some(data) = read_ink(&sidecar_path(path))? else {
-        return Ok((markdown, Vec::new()));
+        return Ok(LoadedNote {
+            markdown,
+            strokes: Vec::new(),
+            anchors: None,
+        });
     };
 
     if data.markdown != markdown {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+        return Err(invalid_data(
             "Markdown and ink no longer match. \
              Keep both files to recover the drawings.",
         ));
     }
 
-    Ok((markdown, data.strokes))
+    Ok(LoadedNote {
+        markdown,
+        strokes: data.strokes,
+        anchors: if data.version == FORMAT_VERSION {
+            data.anchors
+        } else {
+            None
+        },
+    })
 }
 
-pub(crate) fn save_note(path: &Path, markdown: &str, strokes: &[Stroke]) -> io::Result<()> {
+pub(crate) fn save_note(
+    path: &Path,
+    markdown: &str,
+    strokes: &[Stroke],
+    anchors: &[AnchorRecord],
+) -> io::Result<()> {
+    validate_anchors(markdown, strokes, anchors)?;
+
     let sidecar = sidecar_path(path);
     let existing = read_ink(&sidecar)?;
 
@@ -84,6 +148,7 @@ pub(crate) fn save_note(path: &Path, markdown: &str, strokes: &[Stroke]) -> io::
             version: FORMAT_VERSION,
             markdown: markdown.to_owned(),
             strokes: strokes.to_vec(),
+            anchors: Some(anchors.to_vec()),
         };
 
         Some(serde_json::to_string(&data).map_err(io::Error::other)?)
@@ -128,33 +193,50 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    fn anchor() -> AnchorRecord {
+        AnchorRecord {
+            char_offset: 0,
+            reference_y: 24.0,
+        }
+    }
+
     #[test]
     fn plain_markdown_needs_no_sidecar() {
         let path = temporary_note();
 
-        save_note(&path, "# Hello", &[]).unwrap();
+        save_note(&path, "# Hello", &[], &[]).unwrap();
 
         assert!(!sidecar_path(&path).exists());
-        assert_eq!(
-            load_note(&path).unwrap(),
-            ("# Hello".to_string(), Vec::new()),
-        );
+
+        let note = load_note(&path).unwrap();
+
+        assert_eq!(note.markdown, "# Hello");
+        assert!(note.strokes.is_empty());
 
         cleanup(&path);
     }
 
     #[test]
-    fn drawings_survive_round_trip() {
+    fn drawings_and_anchors_survive_round_trip() {
         let path = temporary_note();
 
         let strokes = vec![vec![(10.0, 20.0), (30.0, 40.0)], vec![(50.0, 60.0)]];
 
-        save_note(&path, "# Physics", &strokes).unwrap();
+        let anchors = vec![
+            anchor(),
+            AnchorRecord {
+                char_offset: 4,
+                reference_y: 80.0,
+            },
+        ];
 
-        let (markdown, restored) = load_note(&path).unwrap();
+        save_note(&path, "# Physics", &strokes, &anchors).unwrap();
 
-        assert_eq!(markdown, "# Physics");
-        assert_eq!(restored, strokes);
+        let note = load_note(&path).unwrap();
+
+        assert_eq!(note.markdown, "# Physics");
+        assert_eq!(note.strokes, strokes);
+        assert_eq!(note.anchors, Some(anchors));
 
         cleanup(&path);
     }
@@ -163,7 +245,7 @@ mod tests {
     fn external_text_changes_are_detected() {
         let path = temporary_note();
 
-        save_note(&path, "# Original", &[vec![(10.0, 20.0)]]).unwrap();
+        save_note(&path, "# Original", &[vec![(10.0, 20.0)]], &[anchor()]).unwrap();
 
         fs::write(&path, "# Changed externally").unwrap();
 
@@ -179,14 +261,59 @@ mod tests {
     fn removing_ink_does_not_restore_old_strokes() {
         let path = temporary_note();
 
-        save_note(&path, "# Note", &[vec![(10.0, 20.0)]]).unwrap();
+        save_note(&path, "# Note", &[vec![(10.0, 20.0)]], &[anchor()]).unwrap();
 
-        save_note(&path, "# Note", &[]).unwrap();
+        save_note(&path, "# Note", &[], &[]).unwrap();
 
-        let (_, strokes) = load_note(&path).unwrap();
+        let note = load_note(&path).unwrap();
 
-        assert!(strokes.is_empty());
+        assert!(note.strokes.is_empty());
 
         cleanup(&path);
+    }
+
+    #[test]
+    fn legacy_version_one_is_supported() {
+        let path = temporary_note();
+
+        fs::write(&path, "# Old note").unwrap();
+
+        fs::write(
+            sidecar_path(&path),
+            r##"{
+                "version": 1,
+                "markdown": "# Old note",
+                "strokes": [[[10.0, 20.0]]]
+            }"##,
+        )
+        .unwrap();
+
+        let note = load_note(&path).unwrap();
+
+        assert_eq!(note.strokes, vec![vec![(10.0, 20.0)]]);
+        assert!(note.anchors.is_none());
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn anchor_count_must_match_strokes() {
+        assert!(validate_anchors("# Note", &[vec![(10.0, 20.0)]], &[],).is_err());
+    }
+
+    #[test]
+    fn anchor_offsets_count_unicode_characters() {
+        let strokes = vec![vec![(10.0, 20.0)]];
+
+        let mut record = AnchorRecord {
+            char_offset: 4,
+            reference_y: 24.0,
+        };
+
+        assert!(validate_anchors("café", &strokes, &[record.clone()],).is_ok());
+
+        record.char_offset = 5;
+
+        assert!(validate_anchors("café", &strokes, &[record],).is_err());
     }
 }

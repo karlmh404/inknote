@@ -1,4 +1,5 @@
 use super::Stroke;
+use super::storage::AnchorRecord;
 
 use gtk::glib;
 use gtk::prelude::*;
@@ -70,6 +71,47 @@ impl Anchors {
                 current_y - anchor.original_y
             })
             .collect()
+    }
+
+    pub(super) fn records(&self) -> Vec<AnchorRecord> {
+        let Some(view) = self.view.upgrade() else {
+            return Vec::new();
+        };
+
+        let buffer = view.buffer();
+
+        self.marks
+            .iter()
+            .map(|anchor| {
+                let iter = buffer.iter_at_mark(&anchor.mark);
+
+                AnchorRecord {
+                    char_offset: iter.offset(),
+                    reference_y: f64::from(view.iter_location(&iter).y()),
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn restore(&mut self, records: &[AnchorRecord]) {
+        self.clear();
+
+        let Some(view) = self.view.upgrade() else {
+            return;
+        };
+
+        let buffer = view.buffer();
+
+        for record in records {
+            let iter = buffer.iter_at_offset(record.char_offset);
+
+            let mark = buffer.create_mark(None, &iter, false);
+
+            self.marks.push(Anchor {
+                mark,
+                original_y: record.reference_y,
+            });
+        }
     }
 
     pub(super) fn clear(&mut self) {
