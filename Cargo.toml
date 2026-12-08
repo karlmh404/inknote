@@ -1,0 +1,8 @@
+[package]
+name = "inknote"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gtk = { version = "0.11", package = "gtk4" }
+sourceview5 = "0.11"
