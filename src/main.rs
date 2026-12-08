@@ -1274,7 +1274,7 @@ fn build_ui(app: &gtk::Application) {
     {
         let weak = Rc::downgrade(&editor);
 
-        ui::install_live_markdown(&view, move || {
+        ui::install_live_markdown(&view, &type_button, move || {
             if let Some(editor) = weak.upgrade() {
                 editor.ink.refresh_after_layout();
             }
