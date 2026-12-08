@@ -205,3 +205,37 @@ headerbar.ink-header button.ink-header-action:checked {
 headerbar.ink-header {
     padding: 3px 6px;
 }
+
+
+/* Markdown formatting toolbar */
+
+.ink-format-toolbar {
+    padding: 0 6px 6px 6px;
+}
+
+.ink-format-toolbar > flowboxchild {
+    padding: 0;
+    background: transparent;
+}
+
+button.ink-format {
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    box-shadow: none;
+    padding: 4px;
+    font-size: 1.05em;
+}
+
+button.ink-format:hover {
+    background-color: alpha(currentColor, 0.06);
+}
+
+button.ink-format:active {
+    background-color: alpha(#619b8d, 0.15);
+}
+
+button.ink-format:focus-visible {
+    border-color: #619b8d;
+}

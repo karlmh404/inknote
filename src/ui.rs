@@ -1,4 +1,7 @@
+mod formatting;
 mod icons;
+
+pub(crate) use formatting::install as install_formatting;
 mod palette;
 
 pub(crate) use palette::decorate_selectors;

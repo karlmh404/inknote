@@ -882,6 +882,8 @@ fn build_ui(app: &gtk::Application) {
         ],
     );
 
+    ui::install_formatting(&workspace, &view, &type_button);
+
     let window = gtk::ApplicationWindow::builder()
         .application(app)
         .default_width(preferences.window_width)
