@@ -64,3 +64,126 @@ label.ink-tool-label {
 .ink-toolbar dropdown > button:hover {
     background-color: alpha(currentColor, 0.06);
 }
+
+
+/* Notebook sidebar */
+
+.ink-sidebar {
+    padding: 0;
+}
+
+.ink-sidebar .ink-notebook-title {
+    font-size: 1.05em;
+    font-weight: 600;
+}
+
+.ink-sidebar button.ink-sidebar-action,
+.ink-sidebar button.ink-sidebar-nav,
+.ink-sidebar menubutton.ink-sidebar-action > button,
+.ink-sidebar menubutton.ink-sidebar-nav > button {
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    box-shadow: none;
+    border-radius: 8px;
+    padding: 3px;
+    min-width: 0;
+    min-height: 0;
+    font-weight: normal;
+}
+
+.ink-sidebar button.ink-sidebar-action:hover,
+.ink-sidebar button.ink-sidebar-nav:hover,
+.ink-sidebar menubutton.ink-sidebar-action > button:hover,
+.ink-sidebar menubutton.ink-sidebar-nav > button:hover {
+    background-color: alpha(currentColor, 0.07);
+}
+
+.ink-sidebar button.ink-sidebar-action:focus-visible,
+.ink-sidebar button.ink-sidebar-nav:focus-visible,
+.ink-sidebar menubutton > button:focus-visible {
+    border-color: #619b8d;
+}
+
+.ink-sidebar-caption {
+    font-size: 0.78em;
+    font-weight: normal;
+    opacity: 0.8;
+}
+
+.ink-notebook-search {
+    min-height: 36px;
+    border-radius: 8px;
+}
+
+.ink-notebook-status {
+    font-size: 0.85em;
+    opacity: 0.65;
+    padding: 4px 2px;
+}
+
+.ink-notes {
+    background-color: transparent;
+}
+
+.ink-notes row {
+    border-radius: 7px;
+    margin: 1px 0;
+}
+
+.ink-notes row:hover {
+    background-color: alpha(currentColor, 0.06);
+}
+
+
+/* Unified application chrome */
+
+headerbar.ink-header {
+    background-image: none;
+    background-color: alpha(currentColor, 0.035);
+    box-shadow: none;
+}
+
+button.ink-header-action,
+button.ink-header-action:hover,
+button.ink-header-action:active,
+button.ink-header-action:checked {
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    box-shadow: none;
+    border-radius: 8px;
+    font-weight: normal;
+    padding: 5px 10px;
+}
+
+button.ink-header-action:hover {
+    background-color: alpha(currentColor, 0.07);
+}
+
+button.ink-header-action:checked {
+    background-color: alpha(currentColor, 0.07);
+    border-color: #619b8d;
+}
+
+button.ink-header-action:focus-visible {
+    border-color: #619b8d;
+}
+
+.ink-notes row.ink-active-note,
+.ink-notes row.ink-active-note:hover {
+    background-color: alpha(#619b8d, 0.20);
+    border-radius: 8px;
+}
+
+.ink-notes row.ink-active-note label {
+    font-weight: 500;
+}
+
+.ink-sidebar-caption {
+    font-size: 0.82em;
+}
+
+.ink-sidebar .ink-notebook-title {
+    font-weight: 500;
+}

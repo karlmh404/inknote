@@ -94,6 +94,33 @@ fn create_subfolder(root: &Path, parent: &Path, name: &str) -> io::Result<()> {
     fs::create_dir(parent.join(name))
 }
 
+fn action_content(icon: &str, label: &str) -> gtk::Box {
+    use crate::ui::{ToolIcon, icon_widget};
+
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 3);
+
+    content.set_halign(gtk::Align::Center);
+    content.set_valign(gtk::Align::Center);
+
+    let symbol = match icon {
+        "document-new-symbolic" => Some(ToolIcon::NewNote),
+        "folder-new-symbolic" => Some(ToolIcon::NewFolder),
+        "document-edit-symbolic" => Some(ToolIcon::Rename),
+        "user-trash-symbolic" => Some(ToolIcon::Trash),
+        _ => None,
+    };
+
+    if let Some(symbol) = symbol {
+        content.append(&icon_widget(symbol));
+    }
+
+    let caption = gtk::Label::new(Some(label));
+    caption.add_css_class("ink-sidebar-caption");
+    content.append(&caption);
+
+    content
+}
+
 pub(crate) struct Notebook {
     panel: gtk::Box,
     list: gtk::ListBox,
@@ -107,6 +134,7 @@ pub(crate) struct Notebook {
     search: gtk::SearchEntry,
     search_index: RefCell<Option<search::SearchIndex>>,
     root: RefCell<Option<PathBuf>>,
+    active_note: RefCell<Option<PathBuf>>,
     folder: RefCell<Option<PathBuf>>,
     entries: Rc<RefCell<Vec<Entry>>>,
 }
@@ -116,6 +144,7 @@ impl Notebook {
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 8);
 
         panel.set_size_request(180, -1);
+        panel.add_css_class("ink-sidebar");
         panel.set_margin_top(12);
         panel.set_margin_bottom(12);
         panel.set_margin_start(10);
@@ -131,9 +160,6 @@ impl Notebook {
         status.set_xalign(0.0);
         status.set_wrap(true);
         status.add_css_class("dim-label");
-
-        let choose = gtk::Button::with_label("Open folder");
-        choose.set_action_name(Some("win.notebook"));
 
         let up = gtk::Button::with_label("Parent folder");
         up.set_action_name(Some("win.parent-folder"));
@@ -205,9 +231,6 @@ impl Notebook {
         trash_button.set_label("Trash");
         trash_button.set_menu_model(Some(&trash_menu));
 
-        let refresh = gtk::Button::with_label("Refresh");
-        refresh.set_action_name(Some("win.refresh-notebook"));
-
         let search = gtk::SearchEntry::new();
         search.set_placeholder_text(Some("Search notes"));
 
@@ -223,25 +246,103 @@ impl Notebook {
             .child(&list)
             .build();
 
-        panel.append(&title);
-        panel.append(&choose);
-        panel.append(&up);
-        panel.append(&new_note);
-        panel.append(&new_folder);
-        panel.append(&rename_menu);
-        panel.append(&trash_button);
-        panel.append(&refresh);
+        // Navigation header.
 
-        let recover = gtk::Button::with_label("Recover drafts");
-        recover.set_action_name(Some("win.recover"));
+        title.set_hexpand(true);
+        title.add_css_class("ink-notebook-title");
 
-        panel.append(&recover);
+        let theme = gtk::IconTheme::for_display(&panel.display());
+
+        if theme.has_icon("go-up-symbolic") {
+            up.set_icon_name("go-up-symbolic");
+        } else {
+            up.set_label("Up");
+        }
+
+        up.add_css_class("ink-sidebar-nav");
+        up.set_size_request(36, 40);
+        up.set_tooltip_text(Some("Parent folder"));
+
+        let overflow = gtk::gio::Menu::new();
+
+        overflow.append(Some("Open notebook folder"), Some("win.notebook"));
+
+        overflow.append(Some("Refresh notebook"), Some("win.refresh-notebook"));
+
+        overflow.append(Some("Recover drafts"), Some("win.recover"));
+
+        let more = gtk::MenuButton::new();
+
+        if theme.has_icon("view-more-symbolic") {
+            more.set_icon_name("view-more-symbolic");
+        } else {
+            more.set_label("More");
+        }
+
+        more.set_menu_model(Some(&overflow));
+        more.set_always_show_arrow(false);
+        more.set_size_request(36, 40);
+        more.set_tooltip_text(Some("Notebook options"));
+        more.add_css_class("ink-sidebar-nav");
+
+        let navigation = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+
+        navigation.append(&up);
+        navigation.append(&title);
+        navigation.append(&more);
+
+        // Compact file-management controls.
+
+        new_note.set_child(Some(&action_content("document-new-symbolic", "Note")));
+
+        new_note.set_tooltip_text(Some("Create new note"));
+        new_note.add_css_class("ink-sidebar-action");
+        new_note.set_size_request(42, 48);
+
+        new_folder.set_child(Some(&action_content("folder-new-symbolic", "Folder")));
+
+        new_folder.set_always_show_arrow(false);
+        new_folder.set_tooltip_text(Some("Create folder"));
+        new_folder.add_css_class("ink-sidebar-action");
+        new_folder.set_size_request(42, 48);
+
+        rename_menu.set_child(Some(&action_content("document-edit-symbolic", "Rename")));
+
+        rename_menu.set_always_show_arrow(false);
+        rename_menu.set_tooltip_text(Some("Rename note or folder"));
+        rename_menu.add_css_class("ink-sidebar-action");
+        rename_menu.set_size_request(42, 48);
+
+        trash_button.set_child(Some(&action_content("user-trash-symbolic", "Trash")));
+
+        trash_button.set_always_show_arrow(false);
+        trash_button.set_tooltip_text(Some("Move note or folder to Trash"));
+        trash_button.add_css_class("ink-sidebar-action");
+        trash_button.set_size_request(42, 48);
+
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+
+        actions.set_homogeneous(true);
+
+        actions.append(&new_note);
+        actions.append(&new_folder);
+        actions.append(&rename_menu);
+        actions.append(&trash_button);
+
+        // Give the document list the remaining vertical space.
+
+        list.add_css_class("ink-notes");
+        search.add_css_class("ink-notebook-search");
+        status.add_css_class("ink-notebook-status");
+
+        panel.append(&navigation);
+        panel.append(&actions);
+        panel.append(&search);
 
         panel.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
 
-        panel.append(&search);
-        panel.append(&status);
         panel.append(&scroll);
+        panel.append(&status);
 
         Self {
             panel,
@@ -256,6 +357,7 @@ impl Notebook {
             search,
             search_index: RefCell::new(None),
             root: RefCell::new(None),
+            active_note: RefCell::new(None),
             folder: RefCell::new(None),
             entries: Rc::new(RefCell::new(Vec::new())),
         }
@@ -263,6 +365,39 @@ impl Notebook {
 
     pub(crate) fn widget(&self) -> &gtk::Box {
         &self.panel
+    }
+
+    pub(crate) fn set_active_note(&self, path: Option<&Path>) {
+        if self.active_note.borrow().as_deref() == path {
+            return;
+        }
+
+        self.active_note.replace(path.map(Path::to_path_buf));
+        self.update_active_row();
+    }
+
+    fn update_active_row(&self) {
+        let active = self.active_note.borrow();
+        let entries = self.entries.borrow();
+
+        for (index, entry) in entries.iter().enumerate() {
+            let Ok(index) = i32::try_from(index) else {
+                break;
+            };
+
+            if let Some(row) = self.list.row_at_index(index) {
+                let selected = match entry {
+                    Entry::Note(path) => active.as_ref() == Some(path),
+                    Entry::Folder(_) => false,
+                };
+
+                if selected {
+                    row.add_css_class("ink-active-note");
+                } else {
+                    row.remove_css_class("ink-active-note");
+                }
+            }
+        }
     }
 
     pub(crate) fn root(&self) -> Option<PathBuf> {
@@ -623,6 +758,7 @@ impl Notebook {
             .set_label(&format!("{folders} folders · {notes} notes"));
 
         self.entries.replace(entries);
+        self.update_active_row();
     }
 
     pub(crate) fn connect_open(&self, callback: impl Fn(Entry) + 'static) {

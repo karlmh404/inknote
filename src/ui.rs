@@ -4,6 +4,7 @@ mod palette;
 pub(crate) use palette::decorate_selectors;
 
 pub(crate) use icons::ToolIcon;
+pub(crate) use icons::widget as icon_widget;
 
 use gtk::prelude::*;
 
@@ -21,7 +22,7 @@ pub(crate) fn decorate_button(button: &impl IsA<gtk::Button>, label: &str, icon:
 
     if theme.has_icon(icon) {
         let image = gtk::Image::from_icon_name(icon);
-        image.set_pixel_size(18);
+        image.set_pixel_size(icons::ICON_SIZE);
 
         content.append(&image);
     }

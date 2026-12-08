@@ -543,6 +543,7 @@ impl Editor {
     }
 
     fn update_title(&self) {
+        self.notebook.set_active_note(self.path.borrow().as_deref());
         let name = self
             .path
             .borrow()
@@ -855,6 +856,13 @@ fn build_ui(app: &gtk::Application) {
     autosave_button.set_size_request(-1, 44);
 
     ui::decorate_selectors(&pen_color, &pen_width);
+
+    header.add_css_class("ink-header");
+
+    sidebar_button.add_css_class("ink-header-action");
+    open_button.add_css_class("ink-header-action");
+    save_button.add_css_class("ink-header-action");
+    autosave_button.add_css_class("ink-header-action");
 
     let workspace = ui::workspace(
         &layout,

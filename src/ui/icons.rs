@@ -1,6 +1,9 @@
 use gtk::cairo::{Context, LineCap, LineJoin};
 use gtk::prelude::*;
 
+pub(crate) const ICON_SIZE: i32 = 22;
+const ICON_STROKE: f64 = 1.8;
+
 #[derive(Clone, Copy)]
 pub(crate) enum ToolIcon {
     Type,
@@ -9,20 +12,25 @@ pub(crate) enum ToolIcon {
     Eraser,
     Undo,
     Redo,
+    NewNote,
+    NewFolder,
+    Rename,
+    Trash,
 }
 
-pub(super) fn widget(icon: ToolIcon) -> gtk::DrawingArea {
+pub(crate) fn widget(icon: ToolIcon) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::new();
 
-    area.set_content_width(22);
-    area.set_content_height(22);
+    area.set_content_width(ICON_SIZE);
+    area.set_content_height(ICON_SIZE);
+    area.set_size_request(ICON_SIZE, ICON_SIZE);
     area.set_halign(gtk::Align::Center);
     area.set_valign(gtk::Align::Center);
     area.set_can_target(false);
 
     area.set_draw_func(move |area, cr, width, height| {
         let color = area.color();
-        let size = f64::from(width.min(height));
+        let size = f64::from(width.min(height).min(ICON_SIZE));
 
         cr.translate(
             (f64::from(width) - size) / 2.0,
@@ -38,11 +46,68 @@ pub(super) fn widget(icon: ToolIcon) -> gtk::DrawingArea {
             f64::from(color.alpha()),
         );
 
-        cr.set_line_width(1.8);
+        cr.set_line_width(ICON_STROKE);
         cr.set_line_cap(LineCap::Round);
         cr.set_line_join(LineJoin::Round);
 
         match icon {
+            ToolIcon::NewNote => {
+                line(
+                    cr,
+                    &[
+                        (5., 3.),
+                        (14., 3.),
+                        (19., 8.),
+                        (19., 21.),
+                        (5., 21.),
+                        (5., 3.),
+                    ],
+                );
+                line(cr, &[(14., 3.), (14., 8.), (19., 8.)]);
+                line(cr, &[(9., 14.), (15., 14.)]);
+                line(cr, &[(12., 11.), (12., 17.)]);
+            }
+
+            ToolIcon::NewFolder => {
+                line(
+                    cr,
+                    &[
+                        (3., 6.),
+                        (9., 6.),
+                        (12., 9.),
+                        (21., 9.),
+                        (21., 20.),
+                        (3., 20.),
+                        (3., 6.),
+                    ],
+                );
+                line(cr, &[(9., 14.), (15., 14.)]);
+                line(cr, &[(12., 11.), (12., 17.)]);
+            }
+
+            ToolIcon::Rename => {
+                line(
+                    cr,
+                    &[
+                        (4., 15.),
+                        (16., 3.),
+                        (21., 8.),
+                        (9., 20.),
+                        (3., 21.),
+                        (4., 15.),
+                    ],
+                );
+                line(cr, &[(13., 6.), (18., 11.)]);
+            }
+
+            ToolIcon::Trash => {
+                line(cr, &[(3., 6.), (21., 6.)]);
+                line(cr, &[(9., 6.), (9., 3.), (15., 3.), (15., 6.)]);
+                line(cr, &[(6., 6.), (7., 21.), (17., 21.), (18., 6.)]);
+                line(cr, &[(10., 10.), (10., 17.)]);
+                line(cr, &[(14., 10.), (14., 17.)]);
+            }
+
             ToolIcon::Type => {
                 line(cr, &[(5., 5.), (19., 5.)]);
                 line(cr, &[(5., 5.), (5., 8.)]);
