@@ -1,5 +1,8 @@
+mod anchor;
 pub(crate) mod storage;
 mod touch;
+
+use anchor::Anchors;
 
 use gtk::cairo;
 use gtk::prelude::*;
@@ -73,13 +76,16 @@ pub struct InkLayer {
     ink: Rc<RefCell<Ink>>,
     touch: TouchInput,
     changed: ChangeSignal,
+    anchors: Rc<RefCell<Anchors>>,
 }
 
 impl InkLayer {
-    pub fn new(scroll: &gtk::ScrolledWindow) -> Self {
+    pub fn new(scroll: &gtk::ScrolledWindow, view: &sourceview5::View) -> Self {
         let ink = Rc::new(RefCell::new(Ink::default()));
         let changed = ChangeSignal::default();
         let adjustment = scroll.vadjustment();
+
+        let anchors = Rc::new(RefCell::new(Anchors::new(view, &adjustment)));
 
         scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::External);
 
@@ -106,10 +112,12 @@ impl InkLayer {
             let ink = Rc::clone(&ink);
             let adjustment = adjustment.clone();
 
+            let anchors = Rc::clone(&anchors);
+
             canvas.set_draw_func(move |_, cr, _, _| {
                 cr.translate(0.0, -adjustment.value());
 
-                if let Err(error) = render(cr, &ink.borrow()) {
+                if let Err(error) = render(cr, &ink.borrow(), &anchors.borrow().offsets()) {
                     eprintln!("Ink rendering failed: {error}");
                 }
             });
@@ -203,12 +211,34 @@ impl InkLayer {
 
         let touch = TouchInput::new(&canvas, &adjustment, &ink, &changed);
 
+        {
+            let ink = Rc::downgrade(&ink);
+            let anchors = Rc::downgrade(&anchors);
+
+            view.buffer().connect_begin_user_action(move |_| {
+                if let (Some(ink), Some(anchors)) = (ink.upgrade(), anchors.upgrade()) {
+                    anchors.borrow_mut().sync(&ink.borrow().strokes);
+                }
+            });
+        }
+
+        {
+            let canvas = canvas.downgrade();
+
+            view.buffer().connect_changed(move |_| {
+                if let Some(canvas) = canvas.upgrade() {
+                    canvas.queue_draw();
+                }
+            });
+        }
+
         Self {
             page,
             canvas,
             ink,
             touch,
             changed,
+            anchors,
         }
     }
 
@@ -217,6 +247,8 @@ impl InkLayer {
     }
 
     pub fn set_drawing(&self, enabled: bool) {
+        self.anchors.borrow_mut().sync(&self.ink.borrow().strokes);
+
         self.canvas.set_can_target(enabled);
 
         if !enabled {
@@ -233,6 +265,7 @@ impl InkLayer {
     }
 
     pub fn clear(&self) {
+        self.anchors.borrow_mut().clear();
         self.touch.reset();
         *self.ink.borrow_mut() = Ink::default();
         self.canvas.queue_draw();
@@ -245,10 +278,23 @@ impl InkLayer {
     }
 
     pub fn strokes(&self) -> Vec<Stroke> {
-        self.ink.borrow().strokes.clone()
+        let offsets = self.anchors.borrow().offsets();
+
+        self.ink
+            .borrow()
+            .strokes
+            .iter()
+            .enumerate()
+            .map(|(index, stroke)| {
+                let offset = offsets.get(index).copied().unwrap_or(0.0);
+
+                anchor::translated(stroke, offset)
+            })
+            .collect()
     }
 
     pub fn load(&self, strokes: Vec<Stroke>) {
+        self.anchors.borrow_mut().clear();
         self.touch.reset();
 
         *self.ink.borrow_mut() = Ink {
@@ -267,31 +313,45 @@ impl InkLayer {
     }
 
     pub fn connect_changed(&self, callback: impl Fn() + 'static) {
-        *self.changed.0.borrow_mut() = Some(Box::new(callback));
+        let ink = Rc::downgrade(&self.ink);
+        let anchors = Rc::downgrade(&self.anchors);
+
+        *self.changed.0.borrow_mut() = Some(Box::new(move || {
+            if let (Some(ink), Some(anchors)) = (ink.upgrade(), anchors.upgrade()) {
+                let ink = ink.borrow();
+
+                if ink.modified {
+                    anchors.borrow_mut().sync(&ink.strokes);
+                }
+            }
+
+            callback();
+        }));
     }
 }
 
-fn render(cr: &cairo::Context, ink: &Ink) -> Result<(), cairo::Error> {
+fn render(cr: &cairo::Context, ink: &Ink, offsets: &[f64]) -> Result<(), cairo::Error> {
     cr.set_source_rgb(0.12, 0.42, 0.85);
     cr.set_line_width(3.0);
     cr.set_line_cap(cairo::LineCap::Round);
     cr.set_line_join(cairo::LineJoin::Round);
 
-    for stroke in ink.strokes.iter().chain(ink.active.iter()) {
+    for (index, stroke) in ink.strokes.iter().chain(ink.active.iter()).enumerate() {
+        let offset = offsets.get(index).copied().unwrap_or(0.0);
         let Some(&(x, y)) = stroke.first() else {
             continue;
         };
 
         if stroke.len() == 1 {
-            cr.arc(x, y, 1.5, 0.0, std::f64::consts::TAU);
+            cr.arc(x, y + offset, 1.5, 0.0, std::f64::consts::TAU);
             cr.fill()?;
             continue;
         }
 
-        cr.move_to(x, y);
+        cr.move_to(x, y + offset);
 
         for &(x, y) in stroke.iter().skip(1) {
-            cr.line_to(x, y);
+            cr.line_to(x, y + offset);
         }
 
         cr.stroke()?;

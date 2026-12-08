@@ -213,7 +213,7 @@ fn build_ui(app: &gtk::Application) {
 
     let scroll = gtk::ScrolledWindow::builder().child(&view).build();
 
-    let ink = InkLayer::new(&scroll);
+    let ink = InkLayer::new(&scroll, &view);
 
     let header = gtk::HeaderBar::new();
 
