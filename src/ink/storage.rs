@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct AnchorRecord {
@@ -76,20 +76,15 @@ fn read_ink(path: &Path) -> io::Result<Option<InkFile>> {
     let data: InkFile = serde_json::from_str(&content)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
 
-    if !matches!(data.version, 1 | FORMAT_VERSION) {
+    if !matches!(data.version, 1 | 2 | FORMAT_VERSION) {
         return Err(invalid_data("Unsupported ink format version"));
     }
 
-    if data.strokes.iter().any(|stroke| {
-        stroke.is_empty()
-            || stroke
-                .iter()
-                .any(|&(x, y)| !x.is_finite() || !y.is_finite())
-    }) {
+    if data.strokes.iter().any(|stroke| !stroke.is_valid()) {
         return Err(invalid_data("Invalid stroke data"));
     }
 
-    if data.version == FORMAT_VERSION {
+    if data.version >= 2 {
         let anchors = data
             .anchors
             .as_deref()
@@ -122,7 +117,7 @@ pub(crate) fn load_note(path: &Path) -> io::Result<LoadedNote> {
     Ok(LoadedNote {
         markdown,
         strokes: data.strokes,
-        anchors: if data.version == FORMAT_VERSION {
+        anchors: if data.version >= 2 {
             data.anchors
         } else {
             None
@@ -137,6 +132,10 @@ pub(crate) fn save_note(
     anchors: &[AnchorRecord],
 ) -> io::Result<()> {
     validate_anchors(markdown, strokes, anchors)?;
+
+    if strokes.iter().any(|stroke| !stroke.is_valid()) {
+        return Err(invalid_data("Invalid stroke data"));
+    }
 
     let sidecar = sidecar_path(path);
     let existing = read_ink(&sidecar)?;
@@ -220,7 +219,10 @@ mod tests {
     fn drawings_and_anchors_survive_round_trip() {
         let path = temporary_note();
 
-        let strokes = vec![vec![(10.0, 20.0), (30.0, 40.0)], vec![(50.0, 60.0)]];
+        let strokes = vec![
+            Stroke::from(vec![(10.0, 20.0), (30.0, 40.0)]),
+            Stroke::from(vec![(50.0, 60.0)]),
+        ];
 
         let anchors = vec![
             anchor(),
@@ -245,7 +247,13 @@ mod tests {
     fn external_text_changes_are_detected() {
         let path = temporary_note();
 
-        save_note(&path, "# Original", &[vec![(10.0, 20.0)]], &[anchor()]).unwrap();
+        save_note(
+            &path,
+            "# Original",
+            &[Stroke::from(vec![(10.0, 20.0)])],
+            &[anchor()],
+        )
+        .unwrap();
 
         fs::write(&path, "# Changed externally").unwrap();
 
@@ -261,7 +269,13 @@ mod tests {
     fn removing_ink_does_not_restore_old_strokes() {
         let path = temporary_note();
 
-        save_note(&path, "# Note", &[vec![(10.0, 20.0)]], &[anchor()]).unwrap();
+        save_note(
+            &path,
+            "# Note",
+            &[Stroke::from(vec![(10.0, 20.0)])],
+            &[anchor()],
+        )
+        .unwrap();
 
         save_note(&path, "# Note", &[], &[]).unwrap();
 
@@ -290,7 +304,7 @@ mod tests {
 
         let note = load_note(&path).unwrap();
 
-        assert_eq!(note.strokes, vec![vec![(10.0, 20.0)]]);
+        assert_eq!(note.strokes, vec![Stroke::from(vec![(10.0, 20.0)])]);
         assert!(note.anchors.is_none());
 
         cleanup(&path);
@@ -298,12 +312,12 @@ mod tests {
 
     #[test]
     fn anchor_count_must_match_strokes() {
-        assert!(validate_anchors("# Note", &[vec![(10.0, 20.0)]], &[],).is_err());
+        assert!(validate_anchors("# Note", &[Stroke::from(vec![(10.0, 20.0)])], &[],).is_err());
     }
 
     #[test]
     fn anchor_offsets_count_unicode_characters() {
-        let strokes = vec![vec![(10.0, 20.0)]];
+        let strokes = vec![Stroke::from(vec![(10.0, 20.0)])];
 
         let mut record = AnchorRecord {
             char_offset: 4,

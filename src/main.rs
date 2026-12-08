@@ -233,6 +233,19 @@ fn build_ui(app: &gtk::Application) {
     header.pack_start(&open_button);
     header.pack_start(&draw_button);
     header.pack_start(&undo_ink_button);
+
+    let pen_color = gtk::DropDown::from_strings(&["Black", "Blue", "Red", "Green", "Purple"]);
+
+    pen_color.set_selected(1);
+    pen_color.set_tooltip_text(Some("Pen color"));
+
+    let pen_width = gtk::DropDown::from_strings(&["1 px", "3 px", "5 px", "8 px"]);
+
+    pen_width.set_selected(1);
+    pen_width.set_tooltip_text(Some("Pen thickness"));
+
+    header.pack_start(&pen_color);
+    header.pack_start(&pen_width);
     header.pack_end(&save_button);
 
     let window = gtk::ApplicationWindow::builder()
@@ -250,6 +263,45 @@ fn build_ui(app: &gtk::Application) {
         window: window.downgrade(),
         ink,
     });
+
+    {
+        let editor = Rc::downgrade(&editor);
+
+        pen_color.connect_selected_notify(move |dropdown| {
+            use ink::PenColor;
+
+            let color = match dropdown.selected() {
+                0 => PenColor::Black,
+                1 => PenColor::Blue,
+                2 => PenColor::Red,
+                3 => PenColor::Green,
+                4 => PenColor::Purple,
+                _ => return,
+            };
+
+            if let Some(editor) = editor.upgrade() {
+                editor.ink.set_pen_color(color);
+            }
+        });
+    }
+
+    {
+        let editor = Rc::downgrade(&editor);
+
+        pen_width.connect_selected_notify(move |dropdown| {
+            let width = match dropdown.selected() {
+                0 => 1,
+                1 => 3,
+                2 => 5,
+                3 => 8,
+                _ => return,
+            };
+
+            if let Some(editor) = editor.upgrade() {
+                editor.ink.set_pen_width(width);
+            }
+        });
+    }
 
     {
         let editor = Rc::clone(&editor);

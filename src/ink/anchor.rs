@@ -128,11 +128,12 @@ impl Anchors {
 }
 
 fn stroke_center_y(stroke: &Stroke) -> f64 {
-    let Some(&(_, first_y)) = stroke.first() else {
+    let Some(&(_, first_y)) = stroke.points.first() else {
         return 0.0;
     };
 
     let (min, max) = stroke
+        .points
         .iter()
         .fold((first_y, first_y), |(min, max), &(_, y)| {
             (min.min(y), max.max(y))
@@ -142,7 +143,14 @@ fn stroke_center_y(stroke: &Stroke) -> f64 {
 }
 
 pub(super) fn translated(stroke: &Stroke, offset: f64) -> Stroke {
-    stroke.iter().map(|&(x, y)| (x, y + offset)).collect()
+    Stroke {
+        points: stroke
+            .points
+            .iter()
+            .map(|&(x, y)| (x, y + offset))
+            .collect(),
+        style: stroke.style,
+    }
 }
 
 #[cfg(test)]
@@ -151,25 +159,25 @@ mod tests {
 
     #[test]
     fn center_of_stroke() {
-        let stroke = vec![(10.0, 20.0), (30.0, 60.0), (50.0, 40.0)];
+        let stroke = Stroke::from(vec![(10.0, 20.0), (30.0, 60.0), (50.0, 40.0)]);
 
         assert_eq!(stroke_center_y(&stroke), 40.0);
     }
 
     #[test]
     fn translation_preserves_shape() {
-        let stroke = vec![(10.0, 20.0), (30.0, 40.0)];
+        let stroke = Stroke::from(vec![(10.0, 20.0), (30.0, 40.0)]);
 
         assert_eq!(
             translated(&stroke, 100.0),
-            vec![(10.0, 120.0), (30.0, 140.0)],
+            Stroke::from(vec![(10.0, 120.0), (30.0, 140.0)]),
         );
     }
 
     #[test]
     fn negative_translation() {
-        let stroke = vec![(10.0, 100.0)];
+        let stroke = Stroke::from(vec![(10.0, 100.0)]);
 
-        assert_eq!(translated(&stroke, -50.0), vec![(10.0, 50.0)],);
+        assert_eq!(translated(&stroke, -50.0), Stroke::from(vec![(10.0, 50.0)]),);
     }
 }

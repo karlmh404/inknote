@@ -12,7 +12,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 type Point = (f64, f64);
-pub(crate) type Stroke = Vec<Point>;
+mod style;
+
+use style::PenStyle;
+pub(crate) use style::{PenColor, Stroke};
 
 type ChangeHandler = Box<dyn Fn()>;
 
@@ -31,19 +34,23 @@ impl ChangeSignal {
 struct Ink {
     strokes: Vec<Stroke>,
     active: Option<Stroke>,
+    pen: PenStyle,
     modified: bool,
 }
 
 impl Ink {
     fn begin(&mut self, point: Point) {
-        self.active = Some(vec![point]);
+        self.active = Some(Stroke {
+            points: vec![point],
+            style: self.pen,
+        });
     }
 
     fn extend(&mut self, point: Point) {
         if let Some(stroke) = &mut self.active
-            && stroke.last() != Some(&point)
+            && stroke.points.last() != Some(&point)
         {
-            stroke.push(point);
+            stroke.points.push(point);
         }
     }
 
@@ -258,6 +265,14 @@ impl InkLayer {
         }
     }
 
+    pub fn set_pen_color(&self, color: PenColor) {
+        self.ink.borrow_mut().pen.color = color;
+    }
+
+    pub fn set_pen_width(&self, width: u8) {
+        self.ink.borrow_mut().pen.width = width;
+    }
+
     pub fn undo(&self) {
         self.ink.borrow_mut().undo();
         self.canvas.queue_draw();
@@ -267,7 +282,15 @@ impl InkLayer {
     pub fn clear(&self) {
         self.anchors.borrow_mut().clear();
         self.touch.reset();
-        *self.ink.borrow_mut() = Ink::default();
+        {
+            let mut ink = self.ink.borrow_mut();
+            let pen = ink.pen;
+
+            *ink = Ink {
+                pen,
+                ..Ink::default()
+            };
+        }
         self.canvas.queue_draw();
         self.changed.emit();
     }
@@ -306,8 +329,11 @@ impl InkLayer {
         self.anchors.borrow_mut().clear();
         self.touch.reset();
 
+        let pen = self.ink.borrow().pen;
+
         *self.ink.borrow_mut() = Ink {
             strokes,
+            pen,
             active: None,
             modified: false,
         };
@@ -344,26 +370,30 @@ impl InkLayer {
 }
 
 fn render(cr: &cairo::Context, ink: &Ink, offsets: &[f64]) -> Result<(), cairo::Error> {
-    cr.set_source_rgb(0.12, 0.42, 0.85);
-    cr.set_line_width(3.0);
     cr.set_line_cap(cairo::LineCap::Round);
     cr.set_line_join(cairo::LineJoin::Round);
 
     for (index, stroke) in ink.strokes.iter().chain(ink.active.iter()).enumerate() {
         let offset = offsets.get(index).copied().unwrap_or(0.0);
-        let Some(&(x, y)) = stroke.first() else {
+        let (r, g, b) = stroke.style.color.rgb();
+        let width = f64::from(stroke.style.width);
+
+        cr.set_source_rgb(r, g, b);
+        cr.set_line_width(width);
+
+        let Some(&(x, y)) = stroke.points.first() else {
             continue;
         };
 
-        if stroke.len() == 1 {
-            cr.arc(x, y + offset, 1.5, 0.0, std::f64::consts::TAU);
+        if stroke.points.len() == 1 {
+            cr.arc(x, y + offset, width / 2.0, 0.0, std::f64::consts::TAU);
             cr.fill()?;
             continue;
         }
 
         cr.move_to(x, y + offset);
 
-        for &(x, y) in stroke.iter().skip(1) {
+        for &(x, y) in stroke.points.iter().skip(1) {
             cr.line_to(x, y + offset);
         }
 
@@ -385,7 +415,10 @@ mod tests {
         ink.extend((30.0, 40.0));
         ink.finish();
 
-        assert_eq!(ink.strokes, vec![vec![(10.0, 20.0), (30.0, 40.0)]],);
+        assert_eq!(
+            ink.strokes,
+            vec![Stroke::from(vec![(10.0, 20.0), (30.0, 40.0)])],
+        );
     }
 
     #[test]
@@ -400,7 +433,7 @@ mod tests {
 
         ink.undo();
 
-        assert_eq!(ink.strokes, vec![vec![(10.0, 20.0)]],);
+        assert_eq!(ink.strokes, vec![Stroke::from(vec![(10.0, 20.0)])],);
     }
 
     #[test]
@@ -421,6 +454,6 @@ mod tests {
         ink.extend((10.0, 20.0));
         ink.finish();
 
-        assert_eq!(ink.strokes[0].len(), 1);
+        assert_eq!(ink.strokes[0].points.len(), 1);
     }
 }

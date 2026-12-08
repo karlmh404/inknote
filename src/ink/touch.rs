@@ -199,6 +199,7 @@ fn event_position(event: &gdk::Event, canvas: &gtk::DrawingArea) -> Option<Point
 
 #[cfg(test)]
 mod tests {
+    use super::super::Stroke;
     use super::*;
 
     #[test]
@@ -210,7 +211,10 @@ mod tests {
         touch.update(&1, (20.0, 30.0), 100.0, &mut ink);
         touch.end(&1, None, 100.0, &mut ink);
 
-        assert_eq!(ink.strokes, vec![vec![(10.0, 120.0), (20.0, 130.0)]],);
+        assert_eq!(
+            ink.strokes,
+            vec![Stroke::from(vec![(10.0, 120.0), (20.0, 130.0)])],
+        );
     }
 
     #[test]
