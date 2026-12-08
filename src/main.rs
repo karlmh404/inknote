@@ -234,7 +234,8 @@ fn build_ui(app: &gtk::Application) {
     header.pack_start(&draw_button);
     header.pack_start(&undo_ink_button);
 
-    let pen_color = gtk::DropDown::from_strings(&["Black", "Blue", "Red", "Green", "Purple"]);
+    let pen_color =
+        gtk::DropDown::from_strings(&["Black", "Blue", "Red", "Green", "Purple", "Yellow"]);
 
     pen_color.set_selected(1);
     pen_color.set_tooltip_text(Some("Pen color"));
@@ -244,6 +245,12 @@ fn build_ui(app: &gtk::Application) {
     pen_width.set_selected(1);
     pen_width.set_tooltip_text(Some("Pen thickness"));
 
+    let ink_tool = gtk::DropDown::from_strings(&["Pen", "Highlighter"]);
+
+    ink_tool.set_selected(0);
+    ink_tool.set_tooltip_text(Some("Drawing tool"));
+
+    header.pack_start(&ink_tool);
     header.pack_start(&pen_color);
     header.pack_start(&pen_width);
     header.pack_end(&save_button);
@@ -267,6 +274,22 @@ fn build_ui(app: &gtk::Application) {
     {
         let editor = Rc::downgrade(&editor);
 
+        ink_tool.connect_selected_notify(move |dropdown| {
+            let tool = match dropdown.selected() {
+                0 => ink::PenTool::Pen,
+                1 => ink::PenTool::Highlighter,
+                _ => return,
+            };
+
+            if let Some(editor) = editor.upgrade() {
+                editor.ink.set_pen_tool(tool);
+            }
+        });
+    }
+
+    {
+        let editor = Rc::downgrade(&editor);
+
         pen_color.connect_selected_notify(move |dropdown| {
             use ink::PenColor;
 
@@ -276,6 +299,7 @@ fn build_ui(app: &gtk::Application) {
                 2 => PenColor::Red,
                 3 => PenColor::Green,
                 4 => PenColor::Purple,
+                5 => PenColor::Yellow,
                 _ => return,
             };
 

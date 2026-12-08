@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct AnchorRecord {
@@ -76,7 +76,7 @@ fn read_ink(path: &Path) -> io::Result<Option<InkFile>> {
     let data: InkFile = serde_json::from_str(&content)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
 
-    if !matches!(data.version, 1 | 2 | FORMAT_VERSION) {
+    if !matches!(data.version, 1 | 2 | 3 | FORMAT_VERSION) {
         return Err(invalid_data("Unsupported ink format version"));
     }
 
@@ -282,6 +282,39 @@ mod tests {
         let note = load_note(&path).unwrap();
 
         assert!(note.strokes.is_empty());
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn legacy_version_three_is_supported() {
+        let path = temporary_note();
+
+        fs::write(&path, "# Note").unwrap();
+
+        fs::write(
+            sidecar_path(&path),
+            r##"{
+                "version": 3,
+                "markdown": "# Note",
+                "strokes": [{
+                    "points": [[10.0, 20.0]],
+                    "style": {
+                        "color": "blue",
+                        "width": 3
+                    }
+                }],
+                "anchors": [{
+                    "char_offset": 0,
+                    "reference_y": 24.0
+                }]
+            }"##,
+        )
+        .unwrap();
+
+        let note = load_note(&path).unwrap();
+
+        assert_eq!(note.strokes, vec![Stroke::from(vec![(10.0, 20.0)])],);
 
         cleanup(&path);
     }

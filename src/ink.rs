@@ -15,7 +15,7 @@ type Point = (f64, f64);
 mod style;
 
 use style::PenStyle;
-pub(crate) use style::{PenColor, Stroke};
+pub(crate) use style::{PenColor, PenTool, Stroke};
 
 type ChangeHandler = Box<dyn Fn()>;
 
@@ -265,6 +265,10 @@ impl InkLayer {
         }
     }
 
+    pub fn set_pen_tool(&self, tool: PenTool) {
+        self.ink.borrow_mut().pen.tool = tool;
+    }
+
     pub fn set_pen_color(&self, color: PenColor) {
         self.ink.borrow_mut().pen.color = color;
     }
@@ -376,9 +380,9 @@ fn render(cr: &cairo::Context, ink: &Ink, offsets: &[f64]) -> Result<(), cairo::
     for (index, stroke) in ink.strokes.iter().chain(ink.active.iter()).enumerate() {
         let offset = offsets.get(index).copied().unwrap_or(0.0);
         let (r, g, b) = stroke.style.color.rgb();
-        let width = f64::from(stroke.style.width);
+        let width = stroke.style.render_width();
 
-        cr.set_source_rgb(r, g, b);
+        cr.set_source_rgba(r, g, b, stroke.style.opacity());
         cr.set_line_width(width);
 
         let Some(&(x, y)) = stroke.points.first() else {

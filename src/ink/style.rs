@@ -10,6 +10,7 @@ pub(crate) enum PenColor {
     Red,
     Green,
     Purple,
+    Yellow,
 }
 
 impl PenColor {
@@ -20,14 +21,43 @@ impl PenColor {
             Self::Red => (0.82, 0.23, 0.22),
             Self::Green => (0.15, 0.50, 0.30),
             Self::Purple => (0.53, 0.27, 0.71),
+            Self::Yellow => (0.98, 0.83, 0.08),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PenTool {
+    #[default]
+    Pen,
+    Highlighter,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct PenStyle {
     pub(super) color: PenColor,
     pub(super) width: u8,
+    #[serde(default)]
+    pub(super) tool: PenTool,
+}
+
+impl PenStyle {
+    pub(super) fn opacity(self) -> f64 {
+        match self.tool {
+            PenTool::Pen => 1.0,
+            PenTool::Highlighter => 0.30,
+        }
+    }
+
+    pub(super) fn render_width(self) -> f64 {
+        let width = f64::from(self.width);
+
+        match self.tool {
+            PenTool::Pen => width,
+            PenTool::Highlighter => width * 3.0,
+        }
+    }
 }
 
 impl Default for PenStyle {
@@ -35,6 +65,7 @@ impl Default for PenStyle {
         Self {
             color: PenColor::Blue,
             width: 3,
+            tool: PenTool::Pen,
         }
     }
 }
@@ -88,6 +119,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn old_styled_stroke_defaults_to_pen() {
+        let stroke: Stroke = serde_json::from_str(
+            r#"{
+                "points": [[10.0, 20.0]],
+                "style": {
+                    "color": "blue",
+                    "width": 3
+                }
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(stroke.style.tool, PenTool::Pen);
+        assert_eq!(stroke.style.opacity(), 1.0);
+    }
+
+    #[test]
+    fn highlighter_style_round_trip() {
+        let stroke = Stroke {
+            points: vec![(10.0, 20.0), (30.0, 40.0)],
+            style: PenStyle {
+                color: PenColor::Yellow,
+                width: 5,
+                tool: PenTool::Highlighter,
+            },
+        };
+
+        let json = serde_json::to_string(&stroke).unwrap();
+        let restored: Stroke = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(stroke, restored);
+        assert_eq!(restored.style.opacity(), 0.30);
+        assert_eq!(restored.style.render_width(), 15.0);
+    }
+
+    #[test]
     fn legacy_stroke_gets_default_style() {
         let stroke: Stroke = serde_json::from_str("[[10.0,20.0]]").unwrap();
 
@@ -102,6 +169,7 @@ mod tests {
             style: PenStyle {
                 color: PenColor::Red,
                 width: 8,
+                tool: PenTool::Pen,
             },
         };
 
