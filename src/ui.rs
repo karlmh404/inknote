@@ -1,7 +1,81 @@
+mod icons;
+
+pub(crate) use icons::ToolIcon;
+
 use gtk::prelude::*;
 
 use std::cell::Cell;
 use std::rc::Rc;
+
+pub(crate) fn decorate_button(button: &impl IsA<gtk::Button>, label: &str, icon: &str) {
+    let button: &gtk::Button = button.as_ref();
+
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+
+    content.set_halign(gtk::Align::Center);
+
+    let theme = gtk::IconTheme::for_display(&button.display());
+
+    if theme.has_icon(icon) {
+        let image = gtk::Image::from_icon_name(icon);
+        image.set_pixel_size(18);
+
+        content.append(&image);
+    }
+
+    content.append(&gtk::Label::new(Some(label)));
+
+    button.set_child(Some(&content));
+    button.set_size_request(-1, 44);
+    button.set_focus_on_click(false);
+    button.set_tooltip_text(Some(label));
+}
+
+pub(crate) fn decorate_tool(button: &impl IsA<gtk::Button>, label: &str, icon: ToolIcon) {
+    let button: &gtk::Button = button.as_ref();
+
+    button.add_css_class("ink-tool");
+    button.set_focus_on_click(false);
+    button.set_tooltip_text(Some(label));
+
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 3);
+
+    content.set_halign(gtk::Align::Center);
+
+    let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
+
+    frame.add_css_class("ink-tool-icon");
+    frame.set_halign(gtk::Align::Center);
+    frame.set_valign(gtk::Align::Center);
+    frame.set_size_request(44, 44);
+
+    let image = icons::widget(icon);
+    image.set_hexpand(true);
+    image.set_vexpand(true);
+
+    frame.append(&image);
+
+    let caption = gtk::Label::new(Some(label));
+    caption.add_css_class("ink-tool-label");
+
+    content.append(&frame);
+    content.append(&caption);
+
+    button.set_child(Some(&content));
+}
+
+pub(crate) fn tool_button(
+    label: &str,
+    icon: ToolIcon,
+    group: &gtk::ToggleButton,
+) -> gtk::ToggleButton {
+    let button = gtk::ToggleButton::new();
+
+    button.set_group(Some(group));
+    decorate_tool(&button, label, icon);
+
+    button
+}
 
 pub(crate) fn workspace(layout: &gtk::Paned, controls: &[&gtk::Widget]) -> gtk::Box {
     let toolbar = gtk::FlowBox::new();
@@ -11,9 +85,9 @@ pub(crate) fn workspace(layout: &gtk::Paned, controls: &[&gtk::Widget]) -> gtk::
     toolbar.set_orientation(gtk::Orientation::Horizontal);
 
     toolbar.set_min_children_per_line(1);
-    toolbar.set_max_children_per_line(6);
+    toolbar.set_max_children_per_line(8);
     toolbar.set_homogeneous(false);
-    toolbar.set_column_spacing(6);
+    toolbar.set_column_spacing(8);
     toolbar.set_row_spacing(6);
 
     toolbar.set_margin_top(6);
@@ -22,9 +96,22 @@ pub(crate) fn workspace(layout: &gtk::Paned, controls: &[&gtk::Widget]) -> gtk::
     toolbar.set_margin_end(10);
 
     toolbar.set_vexpand(false);
-    toolbar.add_css_class("toolbar");
+    toolbar.add_css_class("ink-toolbar");
+    toolbar.set_halign(gtk::Align::Center);
+
+    let provider = gtk::CssProvider::new();
+
+    provider.load_from_data(include_str!("ui/toolbar.css"));
+
+    gtk::style_context_add_provider_for_display(
+        &toolbar.display(),
+        &provider,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
 
     for &control in controls {
+        control.set_halign(gtk::Align::Center);
+        control.set_valign(gtk::Align::Center);
         toolbar.insert(control, -1);
     }
 

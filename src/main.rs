@@ -789,21 +789,39 @@ fn build_ui(app: &gtk::Application) {
     let save_button = gtk::Button::with_label("Save");
     save_button.set_action_name(Some("win.save"));
 
-    let draw_button = gtk::ToggleButton::with_label("Draw");
+    let type_button = gtk::ToggleButton::with_label("Type");
 
     let undo_ink_button = gtk::Button::with_label("Undo ink");
 
     undo_ink_button.set_tooltip_text(Some("Undo the last drawing or eraser action."));
 
-    draw_button.set_tooltip_text(Some("Draw anywhere. Save to preserve your drawings."));
+    ui::decorate_tool(&type_button, "Type", ui::ToolIcon::Type);
+
+    type_button.set_active(true);
 
     let (sidebar_button, sidebar_width) = ui::sidebar_toggle(&layout, preferences.sidebar_width);
+
+    ui::decorate_button(&sidebar_button, "Notebook", "view-sidebar-symbolic");
+
+    sidebar_button.set_tooltip_text(Some("Show or hide notebook sidebar (F9)"));
+
+    ui::decorate_button(&open_button, "Open", "document-open-symbolic");
+
+    ui::decorate_button(&save_button, "Save", "document-save-symbolic");
 
     header.pack_start(&sidebar_button);
     header.pack_start(&open_button);
     let redo_ink_button = gtk::Button::with_label("Redo ink");
 
     redo_ink_button.set_tooltip_text(Some("Redo the last undone drawing action."));
+
+    ui::decorate_tool(&undo_ink_button, "Undo", ui::ToolIcon::Undo);
+
+    ui::decorate_tool(&redo_ink_button, "Redo", ui::ToolIcon::Redo);
+
+    undo_ink_button.set_tooltip_text(Some("Undo the last drawing or eraser action"));
+
+    redo_ink_button.set_tooltip_text(Some("Redo the last undone drawing action"));
 
     undo_ink_button.set_sensitive(false);
     redo_ink_button.set_sensitive(false);
@@ -819,10 +837,11 @@ fn build_ui(app: &gtk::Application) {
     pen_width.set_selected(1);
     pen_width.set_tooltip_text(Some("Pen thickness"));
 
-    let ink_tool = gtk::DropDown::from_strings(&["Pen", "Highlighter", "Eraser"]);
+    let pen_button = ui::tool_button("Pen", ui::ToolIcon::Pen, &type_button);
 
-    ink_tool.set_selected(0);
-    ink_tool.set_tooltip_text(Some("Drawing tool"));
+    let highlighter_button = ui::tool_button("Highlight", ui::ToolIcon::Highlight, &type_button);
+
+    let eraser_button = ui::tool_button("Eraser", ui::ToolIcon::Eraser, &type_button);
 
     let autosave_button = gtk::ToggleButton::with_label("Autosave");
 
@@ -831,15 +850,21 @@ fn build_ui(app: &gtk::Application) {
     header.pack_end(&save_button);
     header.pack_end(&autosave_button);
 
+    pen_color.set_size_request(-1, 44);
+    pen_width.set_size_request(-1, 44);
+    autosave_button.set_size_request(-1, 44);
+
     let workspace = ui::workspace(
         &layout,
         &[
-            draw_button.upcast_ref(),
-            ink_tool.upcast_ref(),
-            pen_color.upcast_ref(),
-            pen_width.upcast_ref(),
+            type_button.upcast_ref(),
+            pen_button.upcast_ref(),
+            highlighter_button.upcast_ref(),
+            eraser_button.upcast_ref(),
             undo_ink_button.upcast_ref(),
             redo_ink_button.upcast_ref(),
+            pen_color.upcast_ref(),
+            pen_width.upcast_ref(),
         ],
     );
 
@@ -876,18 +901,17 @@ fn build_ui(app: &gtk::Application) {
         });
     }
 
-    {
-        let editor = Rc::downgrade(&editor);
+    for (button, tool) in [
+        (&pen_button, ink::PenTool::Pen),
+        (&highlighter_button, ink::PenTool::Highlighter),
+        (&eraser_button, ink::PenTool::Eraser),
+    ] {
+        let weak = Rc::downgrade(&editor);
 
-        ink_tool.connect_selected_notify(move |dropdown| {
-            let tool = match dropdown.selected() {
-                0 => ink::PenTool::Pen,
-                1 => ink::PenTool::Highlighter,
-                2 => ink::PenTool::Eraser,
-                _ => return,
-            };
-
-            if let Some(editor) = editor.upgrade() {
+        button.connect_toggled(move |button| {
+            if button.is_active()
+                && let Some(editor) = weak.upgrade()
+            {
                 editor.ink.set_pen_tool(tool);
             }
         });
@@ -937,8 +961,8 @@ fn build_ui(app: &gtk::Application) {
         let editor = Rc::clone(&editor);
         let view = view.clone();
 
-        draw_button.connect_toggled(move |button| {
-            let drawing = button.is_active();
+        type_button.connect_toggled(move |button| {
+            let drawing = !button.is_active();
 
             editor.ink.set_drawing(drawing);
             view.set_editable(!drawing);
@@ -1059,17 +1083,17 @@ fn build_ui(app: &gtk::Application) {
 
     {
         let editor = Rc::clone(&editor);
-        let draw_button = draw_button.downgrade();
+        let type_button = type_button.downgrade();
 
         add_action(&window, "new-note", move || {
             let next = Rc::clone(&editor);
-            let draw_button = draw_button.clone();
+            let type_button = type_button.clone();
 
             editor.confirm_discard(move || {
                 next.new_note();
 
-                if let Some(button) = draw_button.upgrade() {
-                    button.set_active(false);
+                if let Some(button) = type_button.upgrade() {
+                    button.set_active(true);
                 }
             });
         });
