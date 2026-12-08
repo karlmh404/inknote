@@ -125,6 +125,37 @@ pub(crate) fn load_note(path: &Path) -> io::Result<LoadedNote> {
     })
 }
 
+pub(crate) fn recovery_json(
+    source: Option<&Path>,
+    markdown: &str,
+    strokes: &[Stroke],
+    anchors: &[AnchorRecord],
+) -> io::Result<String> {
+    validate_anchors(markdown, strokes, anchors)?;
+
+    if strokes.iter().any(|stroke| !stroke.is_valid()) {
+        return Err(invalid_data("Invalid recovery stroke data"));
+    }
+
+    #[derive(Serialize)]
+    struct Draft<'a> {
+        version: u32,
+        source: Option<&'a Path>,
+        markdown: &'a str,
+        strokes: &'a [Stroke],
+        anchors: &'a [AnchorRecord],
+    }
+
+    serde_json::to_string(&Draft {
+        version: FORMAT_VERSION,
+        source,
+        markdown,
+        strokes,
+        anchors,
+    })
+    .map_err(io::Error::other)
+}
+
 pub(crate) fn save_note(
     path: &Path,
     markdown: &str,

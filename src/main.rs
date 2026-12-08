@@ -1,6 +1,7 @@
 mod document;
 mod ink;
 mod notebook;
+mod recovery;
 mod settings;
 
 use ink::InkLayer;
@@ -20,6 +21,7 @@ struct Editor {
     window: glib::WeakRef<gtk::ApplicationWindow>,
     ink: InkLayer,
     notebook: notebook::Notebook,
+    recovery: recovery::Recovery,
 }
 
 impl Editor {
@@ -32,6 +34,7 @@ impl Editor {
 
         self.path.replace(None);
         self.buffer.set_modified(false);
+        self.clear_recovery();
 
         self.update_title();
     }
@@ -276,6 +279,46 @@ impl Editor {
         }
     }
 
+    fn schedule_recovery(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+
+        self.recovery.schedule(move || {
+            let Some(editor) = weak.upgrade() else {
+                return;
+            };
+
+            editor.recovery.timer_fired();
+
+            if let Err(error) = editor.write_recovery() {
+                editor.show_error("Cannot save recovery draft", &error.to_string());
+            }
+        });
+    }
+
+    fn write_recovery(&self) -> std::io::Result<()> {
+        if !self.buffer.is_modified() && !self.ink.is_modified() {
+            return Ok(());
+        }
+
+        let text = self
+            .buffer
+            .text(&self.buffer.start_iter(), &self.buffer.end_iter(), true);
+
+        let (strokes, anchors) = self.ink.snapshot();
+        let source = self.path.borrow();
+
+        let content =
+            ink::storage::recovery_json(source.as_deref(), text.as_str(), &strokes, &anchors)?;
+
+        self.recovery.write(&content)
+    }
+
+    fn clear_recovery(&self) {
+        if let Err(error) = self.recovery.clear() {
+            eprintln!("Cannot clear recovery draft: {error}");
+        }
+    }
+
     fn update_title(&self) {
         let name = self
             .path
@@ -307,6 +350,7 @@ impl Editor {
 
                 self.path.replace(Some(path.to_path_buf()));
                 self.buffer.set_modified(false);
+                self.clear_recovery();
                 self.update_title();
             }
             Err(error) => {
@@ -328,6 +372,7 @@ impl Editor {
                 self.notebook.refresh();
                 self.path.replace(Some(path.to_path_buf()));
                 self.buffer.set_modified(false);
+                self.clear_recovery();
                 self.update_title();
             }
             Err(error) => {
@@ -562,6 +607,7 @@ fn build_ui(app: &gtk::Application) {
         window: window.downgrade(),
         ink,
         notebook,
+        recovery: recovery::Recovery::default(),
     });
 
     {
@@ -702,6 +748,7 @@ fn build_ui(app: &gtk::Application) {
                     editor.save_workspace(window, &layout);
                 }
 
+                editor.clear_recovery();
                 return glib::Propagation::Proceed;
             }
 
@@ -873,6 +920,7 @@ fn build_ui(app: &gtk::Application) {
         editor.ink.connect_changed(move || {
             if let Some(editor) = weak.upgrade() {
                 editor.update_title();
+                editor.schedule_recovery();
 
                 if let Some(button) = undo_button.upgrade() {
                     button.set_sensitive(editor.ink.can_undo());
@@ -886,6 +934,16 @@ fn build_ui(app: &gtk::Application) {
     }
 
     editor.update_title();
+
+    {
+        let weak = Rc::downgrade(&editor);
+
+        editor.buffer.connect_changed(move |_| {
+            if let Some(editor) = weak.upgrade() {
+                editor.schedule_recovery();
+            }
+        });
+    }
 
     window.present();
     editor.restore_workspace(&preferences);
