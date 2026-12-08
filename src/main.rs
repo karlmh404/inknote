@@ -1,6 +1,7 @@
 mod document;
 mod ink;
 mod notebook;
+mod settings;
 
 use ink::InkLayer;
 
@@ -230,6 +231,51 @@ impl Editor {
         }
     }
 
+    fn restore_workspace(&self, preferences: &settings::Settings) {
+        let Some(root) = preferences.notebook.clone() else {
+            return;
+        };
+
+        if let Err(error) = self.notebook.set_folder(root.clone()) {
+            eprintln!("Cannot restore notebook: {error}");
+            return;
+        }
+
+        if let Some(folder) = &preferences.folder
+            && let Err(error) = self.notebook.navigate(folder)
+        {
+            eprintln!("Cannot restore notebook folder: {error}");
+        }
+
+        if let Some(note) = &preferences.note
+            && let Some(path) = settings::restorable_note(&root, note)
+        {
+            self.open_file(&path);
+        }
+    }
+
+    fn save_workspace(&self, window: &gtk::ApplicationWindow, layout: &gtk::Paned) {
+        let notebook = self.notebook.root();
+
+        let note = match (notebook.as_ref(), self.path.borrow().as_ref()) {
+            (Some(root), Some(note)) => settings::restorable_note(root, note),
+            _ => None,
+        };
+
+        let preferences = settings::Settings {
+            notebook,
+            folder: self.notebook.folder(),
+            note,
+            sidebar_width: layout.position().clamp(180, 600),
+            window_width: window.width().clamp(320, 4096),
+            window_height: window.height().clamp(320, 4096),
+        };
+
+        if let Err(error) = settings::save(&preferences) {
+            eprintln!("Cannot save application preferences: {error}");
+        }
+    }
+
     fn update_title(&self) {
         let name = self
             .path
@@ -411,6 +457,16 @@ fn main() -> glib::ExitCode {
 }
 
 fn build_ui(app: &gtk::Application) {
+    let (preferences, remember) = match settings::load() {
+        Ok(preferences) => (preferences, true),
+        Err(error) => {
+            eprintln!("Cannot read application preferences: {error}");
+
+            // Preserve a damaged configuration for manual recovery.
+            (settings::Settings::default(), false)
+        }
+    };
+
     let buffer = sourceview5::Buffer::new(None);
 
     if let Some(language) = sourceview5::LanguageManager::default().language("markdown") {
@@ -437,7 +493,7 @@ fn build_ui(app: &gtk::Application) {
 
     layout.set_start_child(Some(notebook.widget()));
     layout.set_end_child(Some(ink.widget()));
-    layout.set_position(220);
+    layout.set_position(preferences.sidebar_width);
 
     layout.set_resize_start_child(false);
     layout.set_shrink_start_child(false);
@@ -493,8 +549,8 @@ fn build_ui(app: &gtk::Application) {
 
     let window = gtk::ApplicationWindow::builder()
         .application(app)
-        .default_width(800)
-        .default_height(600)
+        .default_width(preferences.window_width)
+        .default_height(preferences.window_height)
         .child(&layout)
         .build();
 
@@ -638,9 +694,14 @@ fn build_ui(app: &gtk::Application) {
 
     {
         let editor = Rc::clone(&editor);
+        let layout = layout.downgrade();
 
         window.connect_close_request(move |window| {
             if !editor.buffer.is_modified() && !editor.ink.is_modified() {
+                if remember && let Some(layout) = layout.upgrade() {
+                    editor.save_workspace(window, &layout);
+                }
+
                 return glib::Propagation::Proceed;
             }
 
@@ -827,6 +888,7 @@ fn build_ui(app: &gtk::Application) {
     editor.update_title();
 
     window.present();
+    editor.restore_workspace(&preferences);
     view.grab_focus();
 }
 

@@ -260,6 +260,10 @@ impl Notebook {
         &self.panel
     }
 
+    pub(crate) fn root(&self) -> Option<PathBuf> {
+        self.root.borrow().clone()
+    }
+
     pub(crate) fn folder(&self) -> Option<PathBuf> {
         self.folder.borrow().clone()
     }
