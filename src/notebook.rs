@@ -6,26 +6,68 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-fn markdown_files(folder: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut notes = Vec::new();
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Entry {
+    Folder(PathBuf),
+    Note(PathBuf),
+}
+
+impl Entry {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Folder(path) | Self::Note(path) => path,
+        }
+    }
+
+    fn is_folder(&self) -> bool {
+        matches!(self, Self::Folder(_))
+    }
+}
+
+fn directory_entries(folder: &Path) -> io::Result<Vec<Entry>> {
+    let mut entries = Vec::new();
 
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
         let path = entry.path();
+        let kind = entry.file_type()?;
 
-        let is_markdown = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
 
-        if entry.file_type()?.is_file() && is_markdown {
-            notes.push(path);
+        if kind.is_dir() {
+            entries.push(Entry::Folder(path));
+        } else if kind.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        {
+            entries.push(Entry::Note(path));
         }
     }
 
-    notes.sort();
+    entries.sort_by(|a, b| {
+        b.is_folder()
+            .cmp(&a.is_folder())
+            .then_with(|| a.path().cmp(b.path()))
+    });
 
-    Ok(notes)
+    Ok(entries)
+}
+
+fn checked_folder(root: &Path, folder: &Path) -> io::Result<PathBuf> {
+    let folder = fs::canonicalize(folder)?;
+
+    if !folder.starts_with(root) || !folder.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Folder is outside the notebook",
+        ));
+    }
+
+    Ok(folder)
 }
 
 pub(crate) struct Notebook {
@@ -33,8 +75,10 @@ pub(crate) struct Notebook {
     list: gtk::ListBox,
     title: gtk::Label,
     status: gtk::Label,
+    up: gtk::Button,
+    root: RefCell<Option<PathBuf>>,
     folder: RefCell<Option<PathBuf>>,
-    notes: Rc<RefCell<Vec<PathBuf>>>,
+    entries: Rc<RefCell<Vec<Entry>>>,
 }
 
 impl Notebook {
@@ -61,6 +105,10 @@ impl Notebook {
         let choose = gtk::Button::with_label("Open folder");
         choose.set_action_name(Some("win.notebook"));
 
+        let up = gtk::Button::with_label("Parent folder");
+        up.set_action_name(Some("win.parent-folder"));
+        up.set_sensitive(false);
+
         let new_note = gtk::Button::with_label("+ New note");
         new_note.set_action_name(Some("win.new-note"));
 
@@ -81,6 +129,7 @@ impl Notebook {
 
         panel.append(&title);
         panel.append(&choose);
+        panel.append(&up);
         panel.append(&new_note);
         panel.append(&refresh);
 
@@ -94,8 +143,10 @@ impl Notebook {
             list,
             title,
             status,
+            up,
+            root: RefCell::new(None),
             folder: RefCell::new(None),
-            notes: Rc::new(RefCell::new(Vec::new())),
+            entries: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
@@ -108,7 +159,50 @@ impl Notebook {
     }
 
     pub(crate) fn set_folder(&self, folder: PathBuf) -> io::Result<()> {
-        let notes = markdown_files(&folder)?;
+        let folder = fs::canonicalize(folder)?;
+        let entries = directory_entries(&folder)?;
+
+        self.root.replace(Some(folder.clone()));
+        self.show_folder(folder, entries);
+
+        Ok(())
+    }
+
+    pub(crate) fn navigate(&self, folder: &Path) -> io::Result<()> {
+        let root = self
+            .root
+            .borrow()
+            .clone()
+            .ok_or_else(|| io::Error::other("No notebook is open"))?;
+
+        let folder = checked_folder(&root, folder)?;
+        let entries = directory_entries(&folder)?;
+
+        self.show_folder(folder, entries);
+
+        Ok(())
+    }
+
+    pub(crate) fn go_up(&self) -> io::Result<()> {
+        let Some(folder) = self.folder() else {
+            return Ok(());
+        };
+
+        if self.root.borrow().as_ref() == Some(&folder) {
+            return Ok(());
+        }
+
+        if let Some(parent) = folder.parent() {
+            self.navigate(parent)?;
+        }
+
+        Ok(())
+    }
+
+    fn show_folder(&self, folder: PathBuf, entries: Vec<Entry>) {
+        let root = self.root.borrow();
+
+        let is_root = root.as_ref() == Some(&folder);
 
         let name = folder
             .file_name()
@@ -116,12 +210,13 @@ impl Notebook {
             .to_string_lossy();
 
         self.title.set_label(&name);
+
         self.title.set_tooltip_text(Some(&folder.to_string_lossy()));
 
-        self.folder.replace(Some(folder));
-        self.populate(notes);
+        self.up.set_sensitive(!is_root);
 
-        Ok(())
+        self.folder.replace(Some(folder));
+        self.populate(entries);
     }
 
     pub(crate) fn refresh(&self) {
@@ -129,67 +224,79 @@ impl Notebook {
             return;
         };
 
-        match markdown_files(&folder) {
-            Ok(notes) => self.populate(notes),
-            Err(error) => {
-                self.populate(Vec::new());
+        if let Err(error) = self.navigate(&folder) {
+            self.populate(Vec::new());
 
-                self.status
-                    .set_label(&format!("Cannot read folder: {error}"));
-            }
+            self.status
+                .set_label(&format!("Cannot read folder: {error}"));
         }
     }
 
-    fn populate(&self, notes: Vec<PathBuf>) {
+    fn populate(&self, entries: Vec<Entry>) {
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);
         }
 
-        for path in &notes {
+        let folders = entries.iter().filter(|entry| entry.is_folder()).count();
+
+        let notes = entries.len() - folders;
+
+        for entry in &entries {
+            let path = entry.path();
+
             let name = path
                 .file_name()
                 .unwrap_or(path.as_os_str())
                 .to_string_lossy();
 
+            let content = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+
+            let icon = gtk::Image::from_icon_name(if entry.is_folder() {
+                "folder-symbolic"
+            } else {
+                "text-x-generic-symbolic"
+            });
+
             let label = gtk::Label::new(Some(&name));
 
             label.set_xalign(0.0);
-            label.set_margin_top(8);
-            label.set_margin_bottom(8);
-            label.set_margin_start(8);
-            label.set_margin_end(8);
-
+            label.set_hexpand(true);
             label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+
+            content.set_margin_top(8);
+            content.set_margin_bottom(8);
+            content.set_margin_start(8);
+            content.set_margin_end(8);
+
+            content.append(&icon);
+            content.append(&label);
 
             let row = gtk::ListBoxRow::new();
 
-            row.set_child(Some(&label));
+            row.set_child(Some(&content));
             row.set_tooltip_text(Some(&path.to_string_lossy()));
 
             self.list.append(&row);
         }
 
-        if notes.is_empty() {
-            self.status.set_label("No notes yet");
-        } else {
-            self.status.set_label(&format!("{} notes", notes.len()));
-        }
+        self.status
+            .set_label(&format!("{folders} folders · {notes} notes"));
 
-        self.notes.replace(notes);
+        self.entries.replace(entries);
     }
 
-    pub(crate) fn connect_open(&self, callback: impl Fn(PathBuf) + 'static) {
-        let notes = Rc::clone(&self.notes);
+    pub(crate) fn connect_open(&self, callback: impl Fn(Entry) + 'static) {
+        let entries = Rc::clone(&self.entries);
 
         self.list.connect_row_activated(move |_, row| {
             let Ok(index) = usize::try_from(row.index()) else {
                 return;
             };
 
-            let path = notes.borrow().get(index).cloned();
+            let entry = entries.borrow().get(index).cloned();
 
-            if let Some(path) = path {
-                callback(path);
+            if let Some(entry) = entry {
+                callback(entry);
             }
         });
     }
@@ -199,33 +306,72 @@ impl Notebook {
 mod tests {
     use super::*;
 
-    #[test]
-    fn lists_only_markdown_files_in_sorted_order() {
-        let folder = gtk::glib::mkdtemp(std::env::temp_dir().join("inknote-XXXXXX")).unwrap();
+    fn temporary_folder() -> PathBuf {
+        gtk::glib::mkdtemp(std::env::temp_dir().join("inknote-XXXXXX")).unwrap()
+    }
 
+    #[test]
+    fn folders_appear_before_markdown_notes() {
+        let folder = temporary_folder();
+
+        fs::create_dir(folder.join("Physics")).unwrap();
         fs::write(folder.join("B.md"), "").unwrap();
         fs::write(folder.join("A.MD"), "").unwrap();
-
         fs::write(folder.join("A.md.ink.json"), "{}").unwrap();
-
         fs::write(folder.join("other.txt"), "").unwrap();
-
-        fs::create_dir(folder.join("folder.md")).unwrap();
+        fs::write(folder.join(".hidden.md"), "").unwrap();
 
         assert_eq!(
-            markdown_files(&folder).unwrap(),
-            vec![folder.join("A.MD"), folder.join("B.md"),],
+            directory_entries(&folder).unwrap(),
+            vec![
+                Entry::Folder(folder.join("Physics")),
+                Entry::Note(folder.join("A.MD")),
+                Entry::Note(folder.join("B.md")),
+            ],
         );
 
         fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
-    fn empty_notebook_has_no_notes() {
-        let folder = gtk::glib::mkdtemp(std::env::temp_dir().join("inknote-XXXXXX")).unwrap();
+    fn nested_notes_can_be_listed() {
+        let folder = temporary_folder();
+        let nested = folder.join("Mathematics");
 
-        assert!(markdown_files(&folder).unwrap().is_empty());
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("Algebra.md"), "").unwrap();
 
-        fs::remove_dir(folder).unwrap();
+        assert_eq!(
+            directory_entries(&nested).unwrap(),
+            vec![Entry::Note(nested.join("Algebra.md"))],
+        );
+
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn navigation_cannot_escape_notebook_root() {
+        let folder = temporary_folder();
+        let root = fs::canonicalize(&folder).unwrap();
+
+        assert_eq!(
+            checked_folder(&root, root.parent().unwrap())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied,
+        );
+
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn symbolic_links_are_not_listed() {
+        let folder = temporary_folder();
+
+        std::os::unix::fs::symlink("/tmp", folder.join("external")).unwrap();
+
+        assert!(directory_entries(&folder).unwrap().is_empty());
+
+        fs::remove_dir_all(folder).unwrap();
     }
 }

@@ -541,11 +541,33 @@ fn build_ui(app: &gtk::Application) {
     }
 
     {
+        let editor = Rc::clone(&editor);
+
+        add_action(&window, "parent-folder", move || {
+            if let Err(error) = editor.notebook.go_up() {
+                editor.show_error("Cannot navigate to parent folder", &error.to_string());
+            }
+        });
+    }
+
+    {
         let weak = Rc::downgrade(&editor);
 
-        editor.notebook.connect_open(move |path| {
+        editor.notebook.connect_open(move |entry| {
             let Some(editor) = weak.upgrade() else {
                 return;
+            };
+
+            let path = match entry {
+                notebook::Entry::Folder(path) => {
+                    if let Err(error) = editor.notebook.navigate(&path) {
+                        editor.show_error("Cannot open folder", &error.to_string());
+                    }
+
+                    return;
+                }
+
+                notebook::Entry::Note(path) => path,
             };
 
             if editor.path.borrow().as_ref() == Some(&path) {
