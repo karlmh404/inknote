@@ -854,6 +854,8 @@ fn build_ui(app: &gtk::Application) {
     pen_width.set_size_request(-1, 44);
     autosave_button.set_size_request(-1, 44);
 
+    ui::decorate_selectors(&pen_color, &pen_width);
+
     let workspace = ui::workspace(
         &layout,
         &[

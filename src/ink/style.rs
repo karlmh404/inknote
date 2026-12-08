@@ -14,7 +14,7 @@ pub(crate) enum PenColor {
 }
 
 impl PenColor {
-    pub(super) fn rgb(self) -> (f64, f64, f64) {
+    pub(crate) fn rgb(self) -> (f64, f64, f64) {
         match self {
             Self::Black => (0.13, 0.13, 0.13),
             Self::Blue => (0.12, 0.42, 0.85),

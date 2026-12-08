@@ -1,4 +1,7 @@
 mod icons;
+mod palette;
+
+pub(crate) use palette::decorate_selectors;
 
 pub(crate) use icons::ToolIcon;
 
