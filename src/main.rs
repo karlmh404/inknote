@@ -543,6 +543,16 @@ fn build_ui(app: &gtk::Application) {
     {
         let editor = Rc::clone(&editor);
 
+        add_action(&window, "new-folder", move || {
+            if let Err(error) = editor.notebook.create_folder() {
+                editor.show_error("Cannot create folder", &error.to_string());
+            }
+        });
+    }
+
+    {
+        let editor = Rc::clone(&editor);
+
         add_action(&window, "parent-folder", move || {
             if let Err(error) = editor.notebook.go_up() {
                 editor.show_error("Cannot navigate to parent folder", &error.to_string());

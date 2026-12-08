@@ -70,12 +70,34 @@ fn checked_folder(root: &Path, folder: &Path) -> io::Result<PathBuf> {
     Ok(folder)
 }
 
+fn create_subfolder(root: &Path, parent: &Path, name: &str) -> io::Result<()> {
+    let name = name.trim();
+
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.chars().any(char::is_control)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Enter a valid folder name",
+        ));
+    }
+
+    let parent = checked_folder(root, parent)?;
+
+    fs::create_dir(parent.join(name))
+}
+
 pub(crate) struct Notebook {
     panel: gtk::Box,
     list: gtk::ListBox,
     title: gtk::Label,
     status: gtk::Label,
     up: gtk::Button,
+    folder_name: gtk::Entry,
+    folder_popup: gtk::Popover,
     root: RefCell<Option<PathBuf>>,
     folder: RefCell<Option<PathBuf>>,
     entries: Rc<RefCell<Vec<Entry>>>,
@@ -112,6 +134,32 @@ impl Notebook {
         let new_note = gtk::Button::with_label("+ New note");
         new_note.set_action_name(Some("win.new-note"));
 
+        let folder_name = gtk::Entry::new();
+
+        folder_name.set_placeholder_text(Some("Folder name"));
+
+        let create = gtk::Button::with_label("Create folder");
+
+        create.set_action_name(Some("win.new-folder"));
+        create.add_css_class("suggested-action");
+
+        let folder_form = gtk::Box::new(gtk::Orientation::Vertical, 8);
+
+        folder_form.set_margin_top(12);
+        folder_form.set_margin_bottom(12);
+        folder_form.set_margin_start(12);
+        folder_form.set_margin_end(12);
+
+        folder_form.append(&folder_name);
+        folder_form.append(&create);
+
+        let folder_popup = gtk::Popover::new();
+        folder_popup.set_child(Some(&folder_form));
+
+        let new_folder = gtk::MenuButton::new();
+        new_folder.set_label("+ New folder");
+        new_folder.set_popover(Some(&folder_popup));
+
         let refresh = gtk::Button::with_label("Refresh");
         refresh.set_action_name(Some("win.refresh-notebook"));
 
@@ -131,6 +179,7 @@ impl Notebook {
         panel.append(&choose);
         panel.append(&up);
         panel.append(&new_note);
+        panel.append(&new_folder);
         panel.append(&refresh);
 
         panel.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
@@ -144,6 +193,8 @@ impl Notebook {
             title,
             status,
             up,
+            folder_name,
+            folder_popup,
             root: RefCell::new(None),
             folder: RefCell::new(None),
             entries: Rc::new(RefCell::new(Vec::new())),
@@ -217,6 +268,29 @@ impl Notebook {
 
         self.folder.replace(Some(folder));
         self.populate(entries);
+    }
+
+    pub(crate) fn create_folder(&self) -> io::Result<()> {
+        let root = self
+            .root
+            .borrow()
+            .clone()
+            .ok_or_else(|| io::Error::other("Open a notebook first"))?;
+
+        let parent = self
+            .folder()
+            .ok_or_else(|| io::Error::other("No folder selected"))?;
+
+        let name = self.folder_name.text();
+
+        create_subfolder(&root, &parent, name.as_str())?;
+
+        self.folder_name.set_text("");
+        self.folder_popup.popdown();
+
+        self.refresh();
+
+        Ok(())
     }
 
     pub(crate) fn refresh(&self) {
@@ -308,6 +382,57 @@ mod tests {
 
     fn temporary_folder() -> PathBuf {
         gtk::glib::mkdtemp(std::env::temp_dir().join("inknote-XXXXXX")).unwrap()
+    }
+
+    #[test]
+    fn creates_folder_inside_notebook() {
+        let folder = temporary_folder();
+        let root = fs::canonicalize(&folder).unwrap();
+
+        create_subfolder(&root, &root, "Mathematics").unwrap();
+
+        assert!(root.join("Mathematics").is_dir());
+
+        assert_eq!(
+            create_subfolder(&root, &root, "Mathematics")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists,
+        );
+
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn invalid_folder_names_are_rejected() {
+        let folder = temporary_folder();
+        let root = fs::canonicalize(&folder).unwrap();
+
+        for name in ["", " ", ".", "..", ".hidden", "../outside", "A/B", "A\\B"] {
+            assert_eq!(
+                create_subfolder(&root, &root, name).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+            );
+        }
+
+        assert!(directory_entries(&root).unwrap().is_empty());
+
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn cannot_create_folder_outside_notebook() {
+        let folder = temporary_folder();
+        let root = fs::canonicalize(&folder).unwrap();
+
+        assert_eq!(
+            create_subfolder(&root, root.parent().unwrap(), "outside",)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied,
+        );
+
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
