@@ -88,10 +88,10 @@ fn rollback(bundle: &Path, moved: &[(PathBuf, PathBuf)], cause: io::Error) -> io
         }
     }
 
-    if errors.is_empty() {
-        if let Err(error) = fs::remove_dir(bundle) {
-            errors.push(error.to_string());
-        }
+    if errors.is_empty()
+        && let Err(error) = fs::remove_dir(bundle)
+    {
+        errors.push(error.to_string());
     }
 
     if errors.is_empty() {

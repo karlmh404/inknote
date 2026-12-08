@@ -748,6 +748,16 @@ fn build_ui(app: &gtk::Application) {
     {
         let weak = Rc::downgrade(&editor);
 
+        editor.notebook.connect_search({
+            let weak = weak.clone();
+
+            move || {
+                if let Some(editor) = weak.upgrade() {
+                    editor.notebook.update_search();
+                }
+            }
+        });
+
         editor.notebook.connect_open(move |entry| {
             let Some(editor) = weak.upgrade() else {
                 return;
@@ -766,6 +776,10 @@ fn build_ui(app: &gtk::Application) {
             };
 
             if editor.path.borrow().as_ref() == Some(&path) {
+                if let Err(error) = editor.notebook.reveal_note(&path) {
+                    editor.show_error("Cannot reveal note", &error.to_string());
+                }
+
                 return;
             }
 
@@ -773,6 +787,12 @@ fn build_ui(app: &gtk::Application) {
 
             editor.confirm_discard(move || {
                 next.open_file(&path);
+
+                if next.path.borrow().as_ref() == Some(&path)
+                    && let Err(error) = next.notebook.reveal_note(&path)
+                {
+                    next.show_error("Cannot reveal note", &error.to_string());
+                }
             });
         });
     }

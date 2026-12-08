@@ -1,4 +1,5 @@
 mod rename;
+mod search;
 mod trash;
 
 use gtk::prelude::*;
@@ -103,6 +104,8 @@ pub(crate) struct Notebook {
     folder_popup: gtk::Popover,
     rename_name: gtk::Entry,
     rename_popup: gtk::Popover,
+    search: gtk::SearchEntry,
+    search_index: RefCell<Option<search::SearchIndex>>,
     root: RefCell<Option<PathBuf>>,
     folder: RefCell<Option<PathBuf>>,
     entries: Rc<RefCell<Vec<Entry>>>,
@@ -205,6 +208,9 @@ impl Notebook {
         let refresh = gtk::Button::with_label("Refresh");
         refresh.set_action_name(Some("win.refresh-notebook"));
 
+        let search = gtk::SearchEntry::new();
+        search.set_placeholder_text(Some("Search notes"));
+
         let list = gtk::ListBox::new();
 
         list.set_selection_mode(gtk::SelectionMode::None);
@@ -228,6 +234,7 @@ impl Notebook {
 
         panel.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
 
+        panel.append(&search);
         panel.append(&status);
         panel.append(&scroll);
 
@@ -241,6 +248,8 @@ impl Notebook {
             folder_popup,
             rename_name,
             rename_popup,
+            search,
+            search_index: RefCell::new(None),
             root: RefCell::new(None),
             folder: RefCell::new(None),
             entries: Rc::new(RefCell::new(Vec::new())),
@@ -313,6 +322,12 @@ impl Notebook {
         self.up.set_sensitive(!is_root);
 
         self.folder.replace(Some(folder));
+        self.search_index.borrow_mut().take();
+
+        if !self.search.text().is_empty() {
+            self.search.set_text("");
+        }
+
         self.populate(entries);
     }
 
@@ -443,6 +458,13 @@ impl Notebook {
     }
 
     pub(crate) fn refresh(&self) {
+        self.search_index.borrow_mut().take();
+
+        if !self.search.text().trim().is_empty() {
+            self.update_search();
+            return;
+        }
+
         let Some(folder) = self.folder() else {
             return;
         };
@@ -455,7 +477,84 @@ impl Notebook {
         }
     }
 
+    pub(crate) fn connect_search(&self, callback: impl Fn() + 'static) {
+        self.search.connect_search_changed(move |_| {
+            callback();
+        });
+    }
+
+    pub(crate) fn update_search(&self) {
+        let query = self.search.text();
+
+        if query.trim().is_empty() {
+            self.refresh();
+            return;
+        }
+
+        let Some(root) = self.root.borrow().clone() else {
+            self.status.set_label("Open a notebook first");
+            return;
+        };
+
+        if self.search_index.borrow().is_none() {
+            match search::SearchIndex::scan(&root) {
+                Ok(index) => {
+                    self.search_index.replace(Some(index));
+                }
+                Err(error) => {
+                    self.populate(Vec::new());
+                    self.status.set_label(&format!("Search failed: {error}"));
+                    return;
+                }
+            }
+        }
+
+        let (results, total, truncated) = {
+            let index = self.search_index.borrow();
+
+            let Some(index) = index.as_ref() else {
+                return;
+            };
+
+            let (results, total) = index.matching(&query);
+
+            (results, total, index.truncated)
+        };
+
+        let shown = results.len();
+
+        self.populate_entries(results.into_iter().map(Entry::Note).collect(), true);
+
+        let mut status = if total > shown {
+            format!("Showing {shown} of {total} matches")
+        } else {
+            format!("{total} matches")
+        };
+
+        if truncated {
+            status.push_str(" · Scan limit reached");
+        }
+
+        self.status.set_label(&status);
+    }
+
+    pub(crate) fn reveal_note(&self, path: &Path) -> io::Result<()> {
+        let Some(parent) = path.parent() else {
+            return Ok(());
+        };
+
+        if self.folder().as_deref() != Some(parent) || !self.search.text().trim().is_empty() {
+            self.navigate(parent)?;
+        }
+
+        Ok(())
+    }
+
     fn populate(&self, entries: Vec<Entry>) {
+        self.populate_entries(entries, false);
+    }
+
+    fn populate_entries(&self, entries: Vec<Entry>, relative_paths: bool) {
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);
         }
@@ -467,10 +566,19 @@ impl Notebook {
         for entry in &entries {
             let path = entry.path();
 
-            let name = path
-                .file_name()
-                .unwrap_or(path.as_os_str())
-                .to_string_lossy();
+            let root = self.root.borrow();
+
+            let name = if relative_paths {
+                root.as_ref()
+                    .and_then(|root| path.strip_prefix(root).ok())
+                    .unwrap_or(path)
+                    .as_os_str()
+                    .to_string_lossy()
+            } else {
+                path.file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+            };
 
             let content = gtk::Box::new(gtk::Orientation::Horizontal, 8);
 
