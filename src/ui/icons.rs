@@ -16,6 +16,10 @@ pub(crate) enum ToolIcon {
     NewFolder,
     Rename,
     Trash,
+    Sidebar,
+    Open,
+    Save,
+    Autosave,
 }
 
 pub(crate) fn widget(icon: ToolIcon) -> gtk::DrawingArea {
@@ -106,6 +110,59 @@ pub(crate) fn widget(icon: ToolIcon) -> gtk::DrawingArea {
                 line(cr, &[(6., 6.), (7., 21.), (17., 21.), (18., 6.)]);
                 line(cr, &[(10., 10.), (10., 17.)]);
                 line(cr, &[(14., 10.), (14., 17.)]);
+            }
+
+            ToolIcon::Sidebar => {
+                line(cr, &[(3., 4.), (21., 4.), (21., 20.), (3., 20.), (3., 4.)]);
+
+                line(cr, &[(9., 4.), (9., 20.)]);
+                line(cr, &[(5., 8.), (7., 8.)]);
+                line(cr, &[(5., 12.), (7., 12.)]);
+            }
+
+            ToolIcon::Open => {
+                line(
+                    cr,
+                    &[
+                        (3., 19.),
+                        (3., 5.),
+                        (9., 5.),
+                        (12., 8.),
+                        (20., 8.),
+                        (20., 11.),
+                    ],
+                );
+
+                line(
+                    cr,
+                    &[(3., 19.), (6., 11.), (22., 11.), (19., 19.), (3., 19.)],
+                );
+            }
+
+            ToolIcon::Save => {
+                line(
+                    cr,
+                    &[
+                        (4., 3.),
+                        (17., 3.),
+                        (21., 7.),
+                        (21., 21.),
+                        (3., 21.),
+                        (3., 3.),
+                        (4., 3.),
+                    ],
+                );
+
+                line(cr, &[(7., 3.), (7., 9.), (16., 9.), (16., 3.)]);
+
+                line(cr, &[(7., 21.), (7., 14.), (17., 14.), (17., 21.)]);
+            }
+
+            ToolIcon::Autosave => {
+                cr.new_sub_path();
+                cr.arc(12., 12., 9., 0., std::f64::consts::TAU);
+
+                line(cr, &[(12., 6.), (12., 12.), (16., 14.)]);
             }
 
             ToolIcon::Type => {

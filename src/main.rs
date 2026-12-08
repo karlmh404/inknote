@@ -428,6 +428,7 @@ impl Editor {
         self.buffer.end_irreversible_action();
 
         self.ink.load(draft.strokes, Some(draft.anchors));
+        self.ink.refresh_after_layout();
 
         self.recovered_from.replace(Some((path, original)));
 
@@ -574,6 +575,7 @@ impl Editor {
                 self.buffer.set_text(&text);
                 self.buffer.end_irreversible_action();
                 self.ink.load(note.strokes, note.anchors);
+                self.ink.refresh_after_layout();
 
                 let baseline = before.filter(|state| state.matches(path).unwrap_or(false));
 
@@ -802,13 +804,13 @@ fn build_ui(app: &gtk::Application) {
 
     let (sidebar_button, sidebar_width) = ui::sidebar_toggle(&layout, preferences.sidebar_width);
 
-    ui::decorate_button(&sidebar_button, "Notebook", "view-sidebar-symbolic");
+    ui::decorate_header(&sidebar_button, "Notebook", ui::ToolIcon::Sidebar, false);
 
     sidebar_button.set_tooltip_text(Some("Show or hide notebook sidebar (F9)"));
 
-    ui::decorate_button(&open_button, "Open", "document-open-symbolic");
+    ui::decorate_header(&open_button, "Open", ui::ToolIcon::Open, false);
 
-    ui::decorate_button(&save_button, "Save", "document-save-symbolic");
+    ui::decorate_header(&save_button, "Save", ui::ToolIcon::Save, false);
 
     header.pack_start(&sidebar_button);
     header.pack_start(&open_button);
@@ -856,6 +858,8 @@ fn build_ui(app: &gtk::Application) {
     autosave_button.set_size_request(-1, 44);
 
     ui::decorate_selectors(&pen_color, &pen_width);
+
+    ui::decorate_header(&autosave_button, "Autosave", ui::ToolIcon::Autosave, true);
 
     header.add_css_class("ink-header");
 

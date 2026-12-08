@@ -44,7 +44,7 @@ button.ink-tool:focus-visible .ink-tool-icon {
 }
 
 button.ink-tool:disabled {
-    opacity: 0.35;
+    opacity: 0.65;
 }
 
 label.ink-tool-label {
@@ -186,4 +186,22 @@ button.ink-header-action:focus-visible {
 
 .ink-sidebar .ink-notebook-title {
     font-weight: 500;
+}
+
+
+/* Final header refinement */
+
+headerbar.ink-header button.ink-header-action {
+    min-width: 32px;
+    min-height: 36px;
+    padding: 3px 7px;
+}
+
+headerbar.ink-header button.ink-header-action:checked {
+    background-color: alpha(#619b8d, 0.10);
+    border-color: #619b8d;
+}
+
+headerbar.ink-header {
+    padding: 3px 6px;
 }

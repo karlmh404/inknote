@@ -11,28 +11,31 @@ use gtk::prelude::*;
 use std::cell::Cell;
 use std::rc::Rc;
 
-pub(crate) fn decorate_button(button: &impl IsA<gtk::Button>, label: &str, icon: &str) {
+pub(crate) fn decorate_header(
+    button: &impl IsA<gtk::Button>,
+    label: &str,
+    icon: ToolIcon,
+    show_label: bool,
+) {
     let button: &gtk::Button = button.as_ref();
 
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
 
     content.set_halign(gtk::Align::Center);
+    content.set_valign(gtk::Align::Center);
 
-    let theme = gtk::IconTheme::for_display(&button.display());
+    content.append(&icons::widget(icon));
 
-    if theme.has_icon(icon) {
-        let image = gtk::Image::from_icon_name(icon);
-        image.set_pixel_size(icons::ICON_SIZE);
-
-        content.append(&image);
+    if show_label {
+        content.append(&gtk::Label::new(Some(label)));
     }
 
-    content.append(&gtk::Label::new(Some(label)));
-
     button.set_child(Some(&content));
-    button.set_size_request(-1, 44);
+    button.set_size_request(44, 44);
     button.set_focus_on_click(false);
     button.set_tooltip_text(Some(label));
+
+    button.update_property(&[gtk::accessible::Property::Label(label)]);
 }
 
 pub(crate) fn decorate_tool(button: &impl IsA<gtk::Button>, label: &str, icon: ToolIcon) {

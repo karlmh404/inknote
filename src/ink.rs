@@ -12,7 +12,7 @@ use gtk::cairo;
 use gtk::prelude::*;
 use touch::TouchInput;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 type Point = (f64, f64);
@@ -101,6 +101,7 @@ impl Ink {
 pub struct InkLayer {
     page: gtk::Box,
     canvas: gtk::DrawingArea,
+    layout_pending: Rc<Cell<bool>>,
     ink: Rc<RefCell<Ink>>,
     touch: TouchInput,
     changed: ChangeSignal,
@@ -112,6 +113,7 @@ impl InkLayer {
     pub fn new(scroll: &gtk::ScrolledWindow, view: &sourceview5::View) -> Self {
         let ink = Rc::new(RefCell::new(Ink::default()));
         let changed = ChangeSignal::default();
+        let layout_pending = Rc::new(Cell::new(false));
         let history = Rc::new(RefCell::new(History::default()));
         let adjustment = scroll.vadjustment();
 
@@ -144,7 +146,13 @@ impl InkLayer {
 
             let anchors = Rc::clone(&anchors);
 
+            let layout_pending = Rc::clone(&layout_pending);
+
             canvas.set_draw_func(move |_, cr, _, _| {
+                if layout_pending.get() {
+                    return;
+                }
+
                 cr.translate(0.0, -adjustment.value());
 
                 if let Err(error) = render(cr, &ink.borrow(), &anchors.borrow().offsets()) {
@@ -157,6 +165,16 @@ impl InkLayer {
             let canvas = canvas.downgrade();
 
             adjustment.connect_value_changed(move |_| {
+                if let Some(canvas) = canvas.upgrade() {
+                    canvas.queue_draw();
+                }
+            });
+        }
+
+        {
+            let canvas = canvas.downgrade();
+
+            adjustment.connect_changed(move |_| {
                 if let Some(canvas) = canvas.upgrade() {
                     canvas.queue_draw();
                 }
@@ -265,6 +283,7 @@ impl InkLayer {
         Self {
             page,
             canvas,
+            layout_pending,
             ink,
             touch,
             changed,
@@ -355,6 +374,40 @@ impl InkLayer {
         }
         self.canvas.queue_draw();
         self.changed.emit();
+    }
+
+    pub fn refresh_after_layout(&self) {
+        if self.layout_pending.replace(true) {
+            return;
+        }
+
+        self.canvas.queue_draw();
+
+        let pending = Rc::clone(&self.layout_pending);
+
+        self.canvas.add_tick_callback(move |canvas, clock| {
+            let pending = Rc::clone(&pending);
+            let canvas = canvas.downgrade();
+
+            let handler = Rc::new(RefCell::new(None));
+            let disconnect = Rc::clone(&handler);
+
+            let id = clock.connect_after_paint(move |clock| {
+                pending.set(false);
+
+                if let Some(canvas) = canvas.upgrade() {
+                    canvas.queue_draw();
+                }
+
+                if let Some(id) = disconnect.borrow_mut().take() {
+                    clock.disconnect(id);
+                }
+            });
+
+            handler.replace(Some(id));
+
+            gtk::glib::ControlFlow::Break
+        });
     }
 
     pub fn has_active_stroke(&self) -> bool {

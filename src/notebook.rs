@@ -716,12 +716,19 @@ impl Notebook {
                 root.as_ref()
                     .and_then(|root| path.strip_prefix(root).ok())
                     .unwrap_or(path)
-                    .as_os_str()
+                    .with_extension("")
                     .to_string_lossy()
-            } else {
+                    .into_owned()
+            } else if entry.is_folder() {
                 path.file_name()
                     .unwrap_or(path.as_os_str())
                     .to_string_lossy()
+                    .into_owned()
+            } else {
+                path.file_stem()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned()
             };
 
             let content = gtk::Box::new(gtk::Orientation::Horizontal, 8);
