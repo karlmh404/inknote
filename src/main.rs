@@ -228,15 +228,21 @@ fn build_ui(app: &gtk::Application) {
 
     let undo_ink_button = gtk::Button::with_label("Undo ink");
 
-    undo_ink_button.set_tooltip_text(Some(
-        "Remove the last remaining stroke. Eraser undo is not implemented yet.",
-    ));
+    undo_ink_button.set_tooltip_text(Some("Undo the last drawing or eraser action."));
 
     draw_button.set_tooltip_text(Some("Draw anywhere. Save to preserve your drawings."));
 
     header.pack_start(&open_button);
     header.pack_start(&draw_button);
+    let redo_ink_button = gtk::Button::with_label("Redo ink");
+
+    redo_ink_button.set_tooltip_text(Some("Redo the last undone drawing action."));
+
+    undo_ink_button.set_sensitive(false);
+    redo_ink_button.set_sensitive(false);
+
     header.pack_start(&undo_ink_button);
+    header.pack_start(&redo_ink_button);
 
     let pen_color =
         gtk::DropDown::from_strings(&["Black", "Blue", "Red", "Green", "Purple", "Yellow"]);
@@ -358,6 +364,14 @@ fn build_ui(app: &gtk::Application) {
     }
 
     {
+        let editor = Rc::clone(&editor);
+
+        redo_ink_button.connect_clicked(move |_| {
+            editor.ink.redo();
+        });
+    }
+
+    {
         let weak = Rc::downgrade(&editor);
 
         editor.buffer.connect_modified_changed(move |_| {
@@ -425,9 +439,20 @@ fn build_ui(app: &gtk::Application) {
     {
         let weak = Rc::downgrade(&editor);
 
+        let undo_button = undo_ink_button.downgrade();
+        let redo_button = redo_ink_button.downgrade();
+
         editor.ink.connect_changed(move || {
             if let Some(editor) = weak.upgrade() {
                 editor.update_title();
+
+                if let Some(button) = undo_button.upgrade() {
+                    button.set_sensitive(editor.ink.can_undo());
+                }
+
+                if let Some(button) = redo_button.upgrade() {
+                    button.set_sensitive(editor.ink.can_redo());
+                }
             }
         });
     }

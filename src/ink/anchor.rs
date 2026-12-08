@@ -4,9 +4,17 @@ use super::storage::AnchorRecord;
 use gtk::glib;
 use gtk::prelude::*;
 
-struct Anchor {
+pub(super) struct Anchor {
     mark: gtk::TextMark,
     original_y: f64,
+}
+
+impl Drop for Anchor {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.mark.buffer() {
+            buffer.delete_mark(&self.mark);
+        }
+    }
 }
 
 pub(super) struct Anchors {
@@ -31,11 +39,7 @@ impl Anchors {
 
         let buffer = view.buffer();
 
-        while self.marks.len() > strokes.len() {
-            if let Some(anchor) = self.marks.pop() {
-                buffer.delete_mark(&anchor.mark);
-            }
-        }
+        self.marks.truncate(strokes.len());
 
         let (_, buffer_top) = view.window_to_buffer_coords(gtk::TextWindowType::Widget, 0, 0);
 
@@ -114,30 +118,12 @@ impl Anchors {
         }
     }
 
-    pub(super) fn remove_indices(&mut self, indices: &[usize]) {
-        let buffer = self.view.upgrade().map(|view| view.buffer());
-
-        for &index in indices.iter().rev() {
-            if index < self.marks.len() {
-                let anchor = self.marks.remove(index);
-
-                if let Some(buffer) = &buffer {
-                    buffer.delete_mark(&anchor.mark);
-                }
-            }
-        }
+    pub(super) fn marks_mut(&mut self) -> &mut Vec<Anchor> {
+        &mut self.marks
     }
 
     pub(super) fn clear(&mut self) {
-        if let Some(view) = self.view.upgrade() {
-            let buffer = view.buffer();
-
-            for anchor in self.marks.drain(..) {
-                buffer.delete_mark(&anchor.mark);
-            }
-        } else {
-            self.marks.clear();
-        }
+        self.marks.clear();
     }
 }
 

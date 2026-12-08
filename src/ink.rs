@@ -1,5 +1,8 @@
 mod anchor;
 mod eraser;
+mod history;
+
+use history::{Edit, History};
 pub(crate) mod storage;
 mod touch;
 
@@ -36,6 +39,7 @@ struct Ink {
     strokes: Vec<Stroke>,
     active: Option<Stroke>,
     pending_erase: Option<Stroke>,
+    pending_added: Option<usize>,
     pen: PenStyle,
     modified: bool,
 }
@@ -61,19 +65,19 @@ impl Ink {
             if stroke.style.tool == PenTool::Eraser {
                 self.pending_erase = Some(stroke);
             } else {
+                self.pending_added = Some(self.strokes.len());
                 self.strokes.push(stroke);
                 self.modified = true;
             }
         }
     }
 
-    fn erase(&mut self, offsets: &[f64]) -> Vec<usize> {
+    fn erase_indices(&mut self, offsets: &[f64]) -> Vec<usize> {
         let Some(path) = self.pending_erase.take() else {
             return Vec::new();
         };
 
-        let removed: Vec<usize> = self
-            .strokes
+        self.strokes
             .iter()
             .enumerate()
             .filter_map(|(index, stroke)| {
@@ -81,27 +85,11 @@ impl Ink {
 
                 eraser::hits(&path, stroke, offset).then_some(index)
             })
-            .collect();
-
-        for &index in removed.iter().rev() {
-            self.strokes.remove(index);
-        }
-
-        if !removed.is_empty() {
-            self.modified = true;
-        }
-
-        removed
+            .collect()
     }
 
     fn cancel(&mut self) {
         self.active = None;
-    }
-
-    fn undo(&mut self) {
-        if self.active.take().is_none() && self.strokes.pop().is_some() {
-            self.modified = true;
-        }
     }
 
     #[cfg(test)]
@@ -117,12 +105,14 @@ pub struct InkLayer {
     touch: TouchInput,
     changed: ChangeSignal,
     anchors: Rc<RefCell<Anchors>>,
+    history: Rc<RefCell<History<anchor::Anchor>>>,
 }
 
 impl InkLayer {
     pub fn new(scroll: &gtk::ScrolledWindow, view: &sourceview5::View) -> Self {
         let ink = Rc::new(RefCell::new(Ink::default()));
         let changed = ChangeSignal::default();
+        let history = Rc::new(RefCell::new(History::default()));
         let adjustment = scroll.vadjustment();
 
         let anchors = Rc::new(RefCell::new(Anchors::new(view, &adjustment)));
@@ -279,6 +269,7 @@ impl InkLayer {
             touch,
             changed,
             anchors,
+            history,
         }
     }
 
@@ -311,12 +302,46 @@ impl InkLayer {
     }
 
     pub fn undo(&self) {
-        self.ink.borrow_mut().undo();
+        self.step_history(false);
+    }
+
+    pub fn redo(&self) {
+        self.step_history(true);
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.history.borrow().can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.history.borrow().can_redo()
+    }
+
+    fn step_history(&self, redo: bool) {
+        self.touch.reset();
+
+        {
+            let mut ink = self.ink.borrow_mut();
+            let mut anchors = self.anchors.borrow_mut();
+
+            ink.cancel();
+            anchors.sync(&ink.strokes);
+
+            if self
+                .history
+                .borrow_mut()
+                .step(redo, &mut ink.strokes, anchors.marks_mut())
+            {
+                ink.modified = true;
+            }
+        }
+
         self.canvas.queue_draw();
         self.changed.emit();
     }
 
     pub fn clear(&self) {
+        self.history.borrow_mut().clear();
         self.anchors.borrow_mut().clear();
         self.touch.reset();
         {
@@ -363,6 +388,7 @@ impl InkLayer {
     }
 
     pub fn load(&self, strokes: Vec<Stroke>, records: Option<Vec<storage::AnchorRecord>>) {
+        self.history.borrow_mut().clear();
         self.anchors.borrow_mut().clear();
         self.touch.reset();
 
@@ -374,6 +400,7 @@ impl InkLayer {
             active: None,
             modified: false,
             pending_erase: None,
+            pending_added: None,
         };
 
         if let Some(records) = records {
@@ -392,21 +419,35 @@ impl InkLayer {
     pub fn connect_changed(&self, callback: impl Fn() + 'static) {
         let ink = Rc::downgrade(&self.ink);
         let anchors = Rc::downgrade(&self.anchors);
+        let history = Rc::downgrade(&self.history);
 
         *self.changed.0.borrow_mut() = Some(Box::new(move || {
-            if let (Some(ink), Some(anchors)) = (ink.upgrade(), anchors.upgrade()) {
+            if let (Some(ink), Some(anchors), Some(history)) =
+                (ink.upgrade(), anchors.upgrade(), history.upgrade())
+            {
                 let mut ink = ink.borrow_mut();
                 let mut anchors = anchors.borrow_mut();
+                let mut history = history.borrow_mut();
 
-                if ink.modified || ink.pending_erase.is_some() {
+                if ink.pending_added.is_some() || ink.pending_erase.is_some() {
                     anchors.sync(&ink.strokes);
+                }
+
+                if let Some(index) = ink.pending_added.take() {
+                    history.record(Edit::Remove(vec![index]));
                 }
 
                 if ink.pending_erase.is_some() {
                     let offsets = anchors.offsets();
-                    let removed = ink.erase(&offsets);
+                    let indices = ink.erase_indices(&offsets);
 
-                    anchors.remove_indices(&removed);
+                    if !indices.is_empty() {
+                        let inverse =
+                            Edit::Remove(indices).apply(&mut ink.strokes, anchors.marks_mut());
+
+                        history.record(inverse);
+                        ink.modified = true;
+                    }
                 }
             }
 
@@ -458,7 +499,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn eraser_removes_only_matching_strokes() {
+    fn eraser_identifies_only_matching_strokes() {
         let mut ink = Ink::default();
 
         ink.begin((20.0, 20.0));
@@ -467,21 +508,15 @@ mod tests {
         ink.begin((100.0, 100.0));
         ink.finish();
 
-        ink.modified = false;
         ink.pen.tool = PenTool::Eraser;
 
         ink.begin((20.0, 20.0));
         ink.finish();
 
+        let indices = ink.erase_indices(&[0.0, 0.0]);
+
+        assert_eq!(indices, vec![0]);
         assert_eq!(ink.strokes.len(), 2);
-
-        let removed = ink.erase(&[0.0, 0.0]);
-
-        assert_eq!(removed, vec![0]);
-        assert_eq!(ink.strokes.len(), 1);
-        assert_eq!(ink.strokes[0].points, vec![(100.0, 100.0)],);
-
-        assert!(ink.modified);
         assert!(ink.pending_erase.is_none());
     }
 
@@ -500,18 +535,18 @@ mod tests {
     }
 
     #[test]
-    fn undo_removes_last_stroke() {
+    fn completed_stroke_records_its_index() {
         let mut ink = Ink::default();
 
         ink.begin((10.0, 20.0));
         ink.finish();
 
+        assert_eq!(ink.pending_added, Some(0));
+
         ink.begin((30.0, 40.0));
         ink.finish();
 
-        ink.undo();
-
-        assert_eq!(ink.strokes, vec![Stroke::from(vec![(10.0, 20.0)])],);
+        assert_eq!(ink.pending_added, Some(1));
     }
 
     #[test]
