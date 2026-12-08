@@ -1,3 +1,4 @@
+mod autosave;
 mod document;
 mod ink;
 mod notebook;
@@ -22,6 +23,8 @@ struct Editor {
     ink: InkLayer,
     notebook: notebook::Notebook,
     recovery: recovery::Recovery,
+    autosave_button: gtk::ToggleButton,
+    autosave_baseline: RefCell<Option<(PathBuf, autosave::DiskState)>>,
     recovered_from: RefCell<Option<(PathBuf, String)>>,
 }
 
@@ -34,6 +37,7 @@ impl Editor {
         self.buffer.end_irreversible_action();
 
         self.recovered_from.borrow_mut().take();
+        self.autosave_baseline.borrow_mut().take();
         self.path.replace(None);
         self.buffer.set_modified(false);
         self.clear_recovery();
@@ -124,6 +128,10 @@ impl Editor {
 
         match result {
             Ok(Some(path)) => {
+                if let Some((previous, _)) = self.autosave_baseline.borrow_mut().as_mut() {
+                    *previous = path.clone();
+                }
+
                 self.path.replace(Some(path));
                 self.update_title();
             }
@@ -439,6 +447,55 @@ impl Editor {
         }
     }
 
+    fn autosave_if_ready(&self) {
+        if !self.autosave_button.is_active()
+            || self.ink.has_active_stroke()
+            || (!self.buffer.is_modified() && !self.ink.is_modified())
+        {
+            return;
+        }
+
+        let Some(path) = self.path.borrow().clone() else {
+            // Untitled and recovered notes require a manual save.
+            return;
+        };
+
+        let unchanged = match self.autosave_baseline.borrow().as_ref() {
+            Some((original, state)) if original == &path => state.matches(&path),
+            _ => Ok(false),
+        };
+
+        match unchanged {
+            Ok(true) => {
+                self.save_file(&path);
+
+                if self.buffer.is_modified() || self.ink.is_modified() {
+                    self.autosave_button.set_active(false);
+                }
+            }
+
+            Ok(false) => {
+                self.autosave_button.set_active(false);
+
+                self.show_error(
+                    "Autosave stopped",
+                    "The original note or its drawings changed                      outside InkNote. Your recovery draft is                      preserved. Use Save As to save a separate copy.",
+                );
+            }
+
+            Err(error) => {
+                self.autosave_button.set_active(false);
+
+                self.show_error(
+                    "Autosave stopped",
+                    &format!(
+                        "Cannot verify the original note: {error}.                          Your recovery draft is preserved."
+                    ),
+                );
+            }
+        }
+    }
+
     fn schedule_recovery(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
 
@@ -449,8 +506,13 @@ impl Editor {
 
             editor.recovery.timer_fired();
 
-            if let Err(error) = editor.write_recovery() {
-                editor.show_error("Cannot save recovery draft", &error.to_string());
+            match editor.write_recovery() {
+                Ok(()) => editor.autosave_if_ready(),
+                Err(error) => {
+                    editor.autosave_button.set_active(false);
+
+                    editor.show_error("Cannot save recovery draft", &error.to_string());
+                }
             }
         });
     }
@@ -500,6 +562,8 @@ impl Editor {
     }
 
     fn open_file(&self, path: &Path) {
+        let before = autosave::DiskState::read(path).ok();
+
         match ink::storage::load_note(path) {
             Ok(note) => {
                 self.recovered_from.borrow_mut().take();
@@ -508,6 +572,11 @@ impl Editor {
                 self.buffer.set_text(&text);
                 self.buffer.end_irreversible_action();
                 self.ink.load(note.strokes, note.anchors);
+
+                let baseline = before.filter(|state| state.matches(path).unwrap_or(false));
+
+                self.autosave_baseline
+                    .replace(baseline.map(|state| (path.to_path_buf(), state)));
 
                 self.path.replace(Some(path.to_path_buf()));
                 self.buffer.set_modified(false);
@@ -529,6 +598,12 @@ impl Editor {
 
         match ink::storage::save_note(path, text.as_str(), &strokes, &anchors) {
             Ok(()) => {
+                self.autosave_baseline.replace(
+                    autosave::DiskState::read(path)
+                        .ok()
+                        .map(|state| (path.to_path_buf(), state)),
+                );
+
                 self.ink.mark_saved();
                 self.finish_recovery();
                 self.notebook.refresh();
@@ -752,7 +827,12 @@ fn build_ui(app: &gtk::Application) {
     header.pack_start(&ink_tool);
     header.pack_start(&pen_color);
     header.pack_start(&pen_width);
+    let autosave_button = gtk::ToggleButton::with_label("Autosave");
+
+    autosave_button.set_tooltip_text(Some("Automatically save existing notes after changes."));
+
     header.pack_end(&save_button);
+    header.pack_end(&autosave_button);
 
     let window = gtk::ApplicationWindow::builder()
         .application(app)
@@ -770,8 +850,22 @@ fn build_ui(app: &gtk::Application) {
         ink,
         notebook,
         recovery: recovery::Recovery::default(),
+        autosave_button: autosave_button.clone(),
+        autosave_baseline: RefCell::new(None),
         recovered_from: RefCell::new(None),
     });
+
+    {
+        let weak = Rc::downgrade(&editor);
+
+        autosave_button.connect_toggled(move |button| {
+            if button.is_active()
+                && let Some(editor) = weak.upgrade()
+            {
+                editor.schedule_recovery();
+            }
+        });
+    }
 
     {
         let editor = Rc::downgrade(&editor);

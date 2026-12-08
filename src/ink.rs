@@ -357,6 +357,10 @@ impl InkLayer {
         self.changed.emit();
     }
 
+    pub fn has_active_stroke(&self) -> bool {
+        self.ink.borrow().active.is_some()
+    }
+
     pub fn is_modified(&self) -> bool {
         let ink = self.ink.borrow();
         ink.modified || ink.active.is_some()
