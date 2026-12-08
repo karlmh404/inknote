@@ -4,6 +4,7 @@ mod ink;
 mod notebook;
 mod recovery;
 mod settings;
+mod ui;
 
 use ink::InkLayer;
 
@@ -267,7 +268,7 @@ impl Editor {
         }
     }
 
-    fn save_workspace(&self, window: &gtk::ApplicationWindow, layout: &gtk::Paned) {
+    fn save_workspace(&self, window: &gtk::ApplicationWindow, sidebar_width: i32) {
         let notebook = self.notebook.root();
 
         let note = match (notebook.as_ref(), self.path.borrow().as_ref()) {
@@ -279,7 +280,7 @@ impl Editor {
             notebook,
             folder: self.notebook.folder(),
             note,
-            sidebar_width: layout.position().clamp(180, 600),
+            sidebar_width: sidebar_width.clamp(180, 600),
             window_width: window.width().clamp(320, 4096),
             window_height: window.height().clamp(320, 4096),
         };
@@ -796,17 +797,16 @@ fn build_ui(app: &gtk::Application) {
 
     draw_button.set_tooltip_text(Some("Draw anywhere. Save to preserve your drawings."));
 
+    let (sidebar_button, sidebar_width) = ui::sidebar_toggle(&layout, preferences.sidebar_width);
+
+    header.pack_start(&sidebar_button);
     header.pack_start(&open_button);
-    header.pack_start(&draw_button);
     let redo_ink_button = gtk::Button::with_label("Redo ink");
 
     redo_ink_button.set_tooltip_text(Some("Redo the last undone drawing action."));
 
     undo_ink_button.set_sensitive(false);
     redo_ink_button.set_sensitive(false);
-
-    header.pack_start(&undo_ink_button);
-    header.pack_start(&redo_ink_button);
 
     let pen_color =
         gtk::DropDown::from_strings(&["Black", "Blue", "Red", "Green", "Purple", "Yellow"]);
@@ -824,9 +824,6 @@ fn build_ui(app: &gtk::Application) {
     ink_tool.set_selected(0);
     ink_tool.set_tooltip_text(Some("Drawing tool"));
 
-    header.pack_start(&ink_tool);
-    header.pack_start(&pen_color);
-    header.pack_start(&pen_width);
     let autosave_button = gtk::ToggleButton::with_label("Autosave");
 
     autosave_button.set_tooltip_text(Some("Automatically save existing notes after changes."));
@@ -834,11 +831,23 @@ fn build_ui(app: &gtk::Application) {
     header.pack_end(&save_button);
     header.pack_end(&autosave_button);
 
+    let workspace = ui::workspace(
+        &layout,
+        &[
+            draw_button.upcast_ref(),
+            ink_tool.upcast_ref(),
+            pen_color.upcast_ref(),
+            pen_width.upcast_ref(),
+            undo_ink_button.upcast_ref(),
+            redo_ink_button.upcast_ref(),
+        ],
+    );
+
     let window = gtk::ApplicationWindow::builder()
         .application(app)
         .default_width(preferences.window_width)
         .default_height(preferences.window_height)
-        .child(&layout)
+        .child(&workspace)
         .build();
 
     window.set_titlebar(Some(&header));
@@ -997,12 +1006,12 @@ fn build_ui(app: &gtk::Application) {
 
     {
         let editor = Rc::clone(&editor);
-        let layout = layout.downgrade();
+        let sidebar_width = Rc::clone(&sidebar_width);
 
         window.connect_close_request(move |window| {
             if !editor.buffer.is_modified() && !editor.ink.is_modified() {
-                if remember && let Some(layout) = layout.upgrade() {
-                    editor.save_workspace(window, &layout);
+                if remember {
+                    editor.save_workspace(window, sidebar_width.get());
                 }
 
                 editor.clear_recovery();
@@ -1171,6 +1180,18 @@ fn build_ui(app: &gtk::Application) {
     }
 
     app.set_accels_for_action("win.new-note", &["<Control>n"]);
+
+    {
+        let sidebar = sidebar_button.downgrade();
+
+        add_action(&window, "toggle-sidebar", move || {
+            if let Some(sidebar) = sidebar.upgrade() {
+                sidebar.set_active(!sidebar.is_active());
+            }
+        });
+    }
+
+    app.set_accels_for_action("win.toggle-sidebar", &["F9"]);
 
     app.set_accels_for_action("win.open", &["<Control>o"]);
     app.set_accels_for_action("win.save", &["<Control>s"]);
