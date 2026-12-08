@@ -36,7 +36,7 @@ fn ensure_available(path: &Path) -> io::Result<()> {
     }
 }
 
-fn move_file(source: &Path, target: &Path) -> io::Result<()> {
+pub(super) fn move_file(source: &Path, target: &Path) -> io::Result<()> {
     gio::File::for_path(source)
         .move_(
             &gio::File::for_path(target),

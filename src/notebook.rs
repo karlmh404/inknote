@@ -1,4 +1,5 @@
 mod rename;
+mod trash;
 
 use gtk::prelude::*;
 
@@ -191,6 +192,16 @@ impl Notebook {
         rename_menu.set_label("Rename");
         rename_menu.set_popover(Some(&rename_popup));
 
+        let trash_menu = gtk::gio::Menu::new();
+
+        trash_menu.append(Some("Trash open note"), Some("win.trash-note"));
+
+        trash_menu.append(Some("Trash current folder"), Some("win.trash-folder"));
+
+        let trash_button = gtk::MenuButton::new();
+        trash_button.set_label("Trash");
+        trash_button.set_menu_model(Some(&trash_menu));
+
         let refresh = gtk::Button::with_label("Refresh");
         refresh.set_action_name(Some("win.refresh-notebook"));
 
@@ -212,6 +223,7 @@ impl Notebook {
         panel.append(&new_note);
         panel.append(&new_folder);
         panel.append(&rename_menu);
+        panel.append(&trash_button);
         panel.append(&refresh);
 
         panel.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
@@ -377,6 +389,57 @@ impl Notebook {
     fn finish_rename(&self) {
         self.rename_name.set_text("");
         self.rename_popup.popdown();
+    }
+
+    pub(crate) fn trash_note(&self, source: &Path) -> io::Result<()> {
+        let root = self
+            .root
+            .borrow()
+            .clone()
+            .ok_or_else(|| io::Error::other("Open a notebook first"))?;
+
+        let folder = self
+            .folder()
+            .ok_or_else(|| io::Error::other("No folder selected"))?;
+
+        let folder = checked_folder(&root, &folder)?;
+
+        trash::note(&folder, source)?;
+        self.refresh();
+
+        Ok(())
+    }
+
+    pub(crate) fn trash_folder(&self, source: &Path) -> io::Result<()> {
+        let root = self
+            .root
+            .borrow()
+            .clone()
+            .ok_or_else(|| io::Error::other("Open a notebook first"))?;
+
+        let folder = self
+            .folder()
+            .ok_or_else(|| io::Error::other("No folder selected"))?;
+
+        let checked = checked_folder(&root, source)?;
+
+        if folder != checked || checked != source || checked == root {
+            return Err(io::Error::other(
+                "Cannot trash this folder or the notebook root",
+            ));
+        }
+
+        let parent = checked
+            .parent()
+            .ok_or_else(|| io::Error::other("Cannot determine parent folder"))?
+            .to_path_buf();
+
+        trash::send_to_trash(&checked)?;
+
+        self.show_folder(parent, Vec::new());
+        self.refresh();
+
+        Ok(())
     }
 
     pub(crate) fn refresh(&self) {

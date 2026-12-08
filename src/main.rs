@@ -128,6 +128,108 @@ impl Editor {
         }
     }
 
+    fn request_trash(self: &Rc<Self>, folder: bool) {
+        if self.buffer.is_modified() || self.ink.is_modified() {
+            self.show_error(
+                "Unsaved changes",
+                "Save your note before moving files to Trash.",
+            );
+            return;
+        }
+
+        let target = if folder {
+            self.notebook.folder()
+        } else {
+            self.path.borrow().clone()
+        };
+
+        let Some(target) = target else {
+            self.show_error(
+                "Nothing selected",
+                "Open a saved note or notebook folder first.",
+            );
+            return;
+        };
+
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+
+        let name = target
+            .file_name()
+            .unwrap_or(target.as_os_str())
+            .to_string_lossy();
+
+        let detail = if folder {
+            format!("Move {name} and all its contents to the system Trash?")
+        } else {
+            format!(
+                "Move {name} to the system Trash?                  Its drawings will be kept with it."
+            )
+        };
+
+        let dialog = gtk::AlertDialog::builder()
+            .message("Move to Trash?")
+            .detail(detail.as_str())
+            .modal(true)
+            .build();
+
+        dialog.set_buttons(&["Cancel", "Move to Trash"]);
+        dialog.set_cancel_button(0);
+        dialog.set_default_button(0);
+
+        let editor = Rc::clone(self);
+
+        dialog.choose(
+            Some(&window),
+            gio::Cancellable::NONE,
+            move |result| match result {
+                Ok(1) => editor.trash_target(&target, folder),
+                Err(error) if !dialog_cancelled(&error) => {
+                    editor.show_error("Confirmation failed", &error.to_string());
+                }
+                _ => {}
+            },
+        );
+    }
+
+    fn trash_target(&self, target: &Path, folder: bool) {
+        if self.buffer.is_modified() || self.ink.is_modified() {
+            self.show_error("Unsaved changes", "Save your changes before continuing.");
+            return;
+        }
+
+        let current = self.path.borrow().clone();
+
+        let close_note = current.as_ref().is_some_and(|path| {
+            if folder {
+                path.starts_with(target)
+                    || std::fs::canonicalize(path).is_ok_and(|path| path.starts_with(target))
+            } else {
+                path == target
+            }
+        });
+
+        let result = if folder {
+            self.notebook.trash_folder(target)
+        } else if close_note {
+            self.notebook.trash_note(target)
+        } else {
+            Err(std::io::Error::other("The open note has changed"))
+        };
+
+        match result {
+            Ok(()) => {
+                if close_note {
+                    self.new_note();
+                }
+            }
+            Err(error) => {
+                self.show_error("Cannot move to Trash", &error.to_string());
+            }
+        }
+    }
+
     fn update_title(&self) {
         let name = self
             .path
@@ -588,6 +690,22 @@ fn build_ui(app: &gtk::Application) {
                     button.set_active(false);
                 }
             });
+        });
+    }
+
+    {
+        let editor = Rc::clone(&editor);
+
+        add_action(&window, "trash-note", move || {
+            editor.request_trash(false);
+        });
+    }
+
+    {
+        let editor = Rc::clone(&editor);
+
+        add_action(&window, "trash-folder", move || {
+            editor.request_trash(true);
         });
     }
 
