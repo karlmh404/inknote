@@ -125,6 +125,35 @@ pub(crate) fn load_note(path: &Path) -> io::Result<LoadedNote> {
     })
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct RecoveryDraft {
+    version: u32,
+    pub(crate) source: Option<PathBuf>,
+    pub(crate) markdown: String,
+    pub(crate) strokes: Vec<Stroke>,
+    pub(crate) anchors: Vec<AnchorRecord>,
+}
+
+pub(crate) fn decode_recovery(content: &str) -> io::Result<RecoveryDraft> {
+    let draft: RecoveryDraft = serde_json::from_str(content).map_err(io::Error::other)?;
+
+    if draft.version != FORMAT_VERSION {
+        return Err(invalid_data("Unsupported recovery format"));
+    }
+
+    if draft.markdown.contains('\0') {
+        return Err(invalid_data("Invalid recovery text"));
+    }
+
+    validate_anchors(&draft.markdown, &draft.strokes, &draft.anchors)?;
+
+    if draft.strokes.iter().any(|stroke| !stroke.is_valid()) {
+        return Err(invalid_data("Invalid recovery strokes"));
+    }
+
+    Ok(draft)
+}
+
 pub(crate) fn recovery_json(
     source: Option<&Path>,
     markdown: &str,
@@ -228,6 +257,35 @@ mod tests {
             char_offset: 0,
             reference_y: 24.0,
         }
+    }
+
+    #[test]
+    fn recovery_preserves_text_and_ink() {
+        let strokes = vec![Stroke::from(vec![(10.0, 20.0)])];
+
+        let anchors = vec![anchor()];
+
+        let json = recovery_json(None, "# Recovered", &strokes, &anchors).unwrap();
+
+        let draft = decode_recovery(&json).unwrap();
+
+        assert_eq!(draft.markdown, "# Recovered");
+        assert_eq!(draft.strokes, strokes);
+        assert_eq!(draft.anchors, anchors);
+        assert!(draft.source.is_none());
+    }
+
+    #[test]
+    fn invalid_recovery_format_is_rejected() {
+        let json = r#"{
+            "version": 999,
+            "source": null,
+            "markdown": "Test",
+            "strokes": [],
+            "anchors": []
+        }"#;
+
+        assert!(decode_recovery(json).is_err());
     }
 
     #[test]

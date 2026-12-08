@@ -232,6 +232,11 @@ impl Notebook {
         panel.append(&trash_button);
         panel.append(&refresh);
 
+        let recover = gtk::Button::with_label("Recover drafts");
+        recover.set_action_name(Some("win.recover"));
+
+        panel.append(&recover);
+
         panel.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
 
         panel.append(&search);

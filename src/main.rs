@@ -22,6 +22,7 @@ struct Editor {
     ink: InkLayer,
     notebook: notebook::Notebook,
     recovery: recovery::Recovery,
+    recovered_from: RefCell<Option<(PathBuf, String)>>,
 }
 
 impl Editor {
@@ -32,6 +33,7 @@ impl Editor {
         self.buffer.set_text("");
         self.buffer.end_irreversible_action();
 
+        self.recovered_from.borrow_mut().take();
         self.path.replace(None);
         self.buffer.set_modified(false);
         self.clear_recovery();
@@ -279,6 +281,164 @@ impl Editor {
         }
     }
 
+    fn offer_recovery(self: &Rc<Self>, manual: bool) {
+        if self.buffer.is_modified() || self.ink.is_modified() {
+            if manual {
+                self.show_error(
+                    "Unsaved changes",
+                    "Save your current note before recovering another.",
+                );
+            }
+
+            return;
+        }
+
+        match self.recovery.drafts() {
+            Ok(drafts) if !drafts.is_empty() => {
+                self.show_recovery(Rc::new(drafts), 0);
+            }
+            Ok(_) => {
+                if manual {
+                    self.show_error(
+                        "No recovery drafts",
+                        "There are no interrupted notes to recover.",
+                    );
+                }
+            }
+            Err(error) => {
+                self.show_error("Cannot list recovery drafts", &error.to_string());
+            }
+        }
+    }
+
+    fn show_recovery(self: &Rc<Self>, drafts: Rc<Vec<PathBuf>>, mut index: usize) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+
+        // Preserve unreadable drafts and continue to older ones.
+        let (path, original, draft) = loop {
+            let Some(path) = drafts.get(index).cloned() else {
+                self.show_error(
+                    "Recovery unavailable",
+                    "No readable recovery drafts remain.",
+                );
+                return;
+            };
+
+            match std::fs::read_to_string(&path).and_then(|original| {
+                let draft = ink::storage::decode_recovery(&original)?;
+
+                Ok((original, draft))
+            }) {
+                Ok((original, draft)) => {
+                    break (path, original, draft);
+                }
+                Err(error) => {
+                    eprintln!("Cannot read recovery draft {}: {error}", path.display(),);
+
+                    index += 1;
+                }
+            }
+        };
+
+        let source = draft
+            .source
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "Untitled note".to_string());
+
+        let preview: String = draft.markdown.chars().take(180).collect();
+
+        let detail = format!(
+            "Draft {} of {}\n\
+             Original: {}\n\
+             Handwritten strokes: {}\n\n\
+             {}\n\n\
+             Recover as a new note without overwriting the original?",
+            index + 1,
+            drafts.len(),
+            source,
+            draft.strokes.len(),
+            preview,
+        );
+
+        let dialog = gtk::AlertDialog::builder()
+            .message("Recover unsaved work?")
+            .detail(detail.as_str())
+            .modal(true)
+            .build();
+
+        if index + 1 < drafts.len() {
+            dialog.set_buttons(&["Later", "Recover copy", "Next older"]);
+        } else {
+            dialog.set_buttons(&["Later", "Recover copy"]);
+        }
+
+        dialog.set_cancel_button(0);
+        dialog.set_default_button(1);
+
+        let editor = Rc::clone(self);
+
+        dialog.choose(
+            Some(&window),
+            gio::Cancellable::NONE,
+            move |result| match result {
+                Ok(1) => {
+                    editor.restore_recovery(path, original, draft);
+                }
+                Ok(2) => {
+                    editor.show_recovery(drafts, index + 1);
+                }
+                Err(error) if !dialog_cancelled(&error) => {
+                    editor.show_error("Recovery dialog failed", &error.to_string());
+                }
+                _ => {}
+            },
+        );
+    }
+
+    fn restore_recovery(
+        self: &Rc<Self>,
+        path: PathBuf,
+        original: String,
+        draft: ink::storage::RecoveryDraft,
+    ) {
+        if self.buffer.is_modified() || self.ink.is_modified() {
+            self.show_error(
+                "Unsaved changes",
+                "Save your current note before recovering another.",
+            );
+            return;
+        }
+
+        self.new_note();
+
+        self.buffer.begin_irreversible_action();
+        self.buffer.set_text(&draft.markdown);
+        self.buffer.end_irreversible_action();
+
+        self.ink.load(draft.strokes, Some(draft.anchors));
+
+        self.recovered_from.replace(Some((path, original)));
+
+        // Recovered documents are deliberately untitled.
+        self.buffer.set_modified(true);
+
+        self.update_title();
+        self.schedule_recovery();
+    }
+
+    fn finish_recovery(&self) {
+        let recovered = self.recovered_from.borrow_mut().take();
+
+        if let Some((path, original)) = recovered
+            && let Err(error) = recovery::retire_draft(&path, &original)
+        {
+            eprintln!("Cannot retire recovered draft: {error}");
+        }
+    }
+
     fn schedule_recovery(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
 
@@ -342,6 +502,7 @@ impl Editor {
     fn open_file(&self, path: &Path) {
         match ink::storage::load_note(path) {
             Ok(note) => {
+                self.recovered_from.borrow_mut().take();
                 let text = note.markdown;
                 self.buffer.begin_irreversible_action();
                 self.buffer.set_text(&text);
@@ -369,6 +530,7 @@ impl Editor {
         match ink::storage::save_note(path, text.as_str(), &strokes, &anchors) {
             Ok(()) => {
                 self.ink.mark_saved();
+                self.finish_recovery();
                 self.notebook.refresh();
                 self.path.replace(Some(path.to_path_buf()));
                 self.buffer.set_modified(false);
@@ -608,6 +770,7 @@ fn build_ui(app: &gtk::Application) {
         ink,
         notebook,
         recovery: recovery::Recovery::default(),
+        recovered_from: RefCell::new(None),
     });
 
     {
@@ -772,6 +935,14 @@ fn build_ui(app: &gtk::Application) {
 
         add_action(&window, "notebook", move || {
             editor.choose_notebook();
+        });
+    }
+
+    {
+        let editor = Rc::clone(&editor);
+
+        add_action(&window, "recover", move || {
+            editor.offer_recovery(true);
         });
     }
 
@@ -947,6 +1118,7 @@ fn build_ui(app: &gtk::Application) {
 
     window.present();
     editor.restore_workspace(&preferences);
+    editor.offer_recovery(false);
     view.grab_focus();
 }
 
