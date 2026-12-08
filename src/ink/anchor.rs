@@ -114,6 +114,20 @@ impl Anchors {
         }
     }
 
+    pub(super) fn remove_indices(&mut self, indices: &[usize]) {
+        let buffer = self.view.upgrade().map(|view| view.buffer());
+
+        for &index in indices.iter().rev() {
+            if index < self.marks.len() {
+                let anchor = self.marks.remove(index);
+
+                if let Some(buffer) = &buffer {
+                    buffer.delete_mark(&anchor.mark);
+                }
+            }
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         if let Some(view) = self.view.upgrade() {
             let buffer = view.buffer();

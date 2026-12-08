@@ -228,6 +228,10 @@ fn build_ui(app: &gtk::Application) {
 
     let undo_ink_button = gtk::Button::with_label("Undo ink");
 
+    undo_ink_button.set_tooltip_text(Some(
+        "Remove the last remaining stroke. Eraser undo is not implemented yet.",
+    ));
+
     draw_button.set_tooltip_text(Some("Draw anywhere. Save to preserve your drawings."));
 
     header.pack_start(&open_button);
@@ -245,7 +249,7 @@ fn build_ui(app: &gtk::Application) {
     pen_width.set_selected(1);
     pen_width.set_tooltip_text(Some("Pen thickness"));
 
-    let ink_tool = gtk::DropDown::from_strings(&["Pen", "Highlighter"]);
+    let ink_tool = gtk::DropDown::from_strings(&["Pen", "Highlighter", "Eraser"]);
 
     ink_tool.set_selected(0);
     ink_tool.set_tooltip_text(Some("Drawing tool"));
@@ -278,6 +282,7 @@ fn build_ui(app: &gtk::Application) {
             let tool = match dropdown.selected() {
                 0 => ink::PenTool::Pen,
                 1 => ink::PenTool::Highlighter,
+                2 => ink::PenTool::Eraser,
                 _ => return,
             };
 

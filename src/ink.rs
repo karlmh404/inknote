@@ -1,4 +1,5 @@
 mod anchor;
+mod eraser;
 pub(crate) mod storage;
 mod touch;
 
@@ -34,6 +35,7 @@ impl ChangeSignal {
 struct Ink {
     strokes: Vec<Stroke>,
     active: Option<Stroke>,
+    pending_erase: Option<Stroke>,
     pen: PenStyle,
     modified: bool,
 }
@@ -56,9 +58,40 @@ impl Ink {
 
     fn finish(&mut self) {
         if let Some(stroke) = self.active.take() {
-            self.strokes.push(stroke);
+            if stroke.style.tool == PenTool::Eraser {
+                self.pending_erase = Some(stroke);
+            } else {
+                self.strokes.push(stroke);
+                self.modified = true;
+            }
+        }
+    }
+
+    fn erase(&mut self, offsets: &[f64]) -> Vec<usize> {
+        let Some(path) = self.pending_erase.take() else {
+            return Vec::new();
+        };
+
+        let removed: Vec<usize> = self
+            .strokes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, stroke)| {
+                let offset = offsets.get(index).copied().unwrap_or(0.0);
+
+                eraser::hits(&path, stroke, offset).then_some(index)
+            })
+            .collect();
+
+        for &index in removed.iter().rev() {
+            self.strokes.remove(index);
+        }
+
+        if !removed.is_empty() {
             self.modified = true;
         }
+
+        removed
     }
 
     fn cancel(&mut self) {
@@ -340,6 +373,7 @@ impl InkLayer {
             pen,
             active: None,
             modified: false,
+            pending_erase: None,
         };
 
         if let Some(records) = records {
@@ -361,10 +395,18 @@ impl InkLayer {
 
         *self.changed.0.borrow_mut() = Some(Box::new(move || {
             if let (Some(ink), Some(anchors)) = (ink.upgrade(), anchors.upgrade()) {
-                let ink = ink.borrow();
+                let mut ink = ink.borrow_mut();
+                let mut anchors = anchors.borrow_mut();
 
-                if ink.modified {
-                    anchors.borrow_mut().sync(&ink.strokes);
+                if ink.modified || ink.pending_erase.is_some() {
+                    anchors.sync(&ink.strokes);
+                }
+
+                if ink.pending_erase.is_some() {
+                    let offsets = anchors.offsets();
+                    let removed = ink.erase(&offsets);
+
+                    anchors.remove_indices(&removed);
                 }
             }
 
@@ -379,7 +421,11 @@ fn render(cr: &cairo::Context, ink: &Ink, offsets: &[f64]) -> Result<(), cairo::
 
     for (index, stroke) in ink.strokes.iter().chain(ink.active.iter()).enumerate() {
         let offset = offsets.get(index).copied().unwrap_or(0.0);
-        let (r, g, b) = stroke.style.color.rgb();
+        let (r, g, b) = if stroke.style.tool == PenTool::Eraser {
+            (0.5, 0.5, 0.5)
+        } else {
+            stroke.style.color.rgb()
+        };
         let width = stroke.style.render_width();
 
         cr.set_source_rgba(r, g, b, stroke.style.opacity());
@@ -410,6 +456,34 @@ fn render(cr: &cairo::Context, ink: &Ink, offsets: &[f64]) -> Result<(), cairo::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eraser_removes_only_matching_strokes() {
+        let mut ink = Ink::default();
+
+        ink.begin((20.0, 20.0));
+        ink.finish();
+
+        ink.begin((100.0, 100.0));
+        ink.finish();
+
+        ink.modified = false;
+        ink.pen.tool = PenTool::Eraser;
+
+        ink.begin((20.0, 20.0));
+        ink.finish();
+
+        assert_eq!(ink.strokes.len(), 2);
+
+        let removed = ink.erase(&[0.0, 0.0]);
+
+        assert_eq!(removed, vec![0]);
+        assert_eq!(ink.strokes.len(), 1);
+        assert_eq!(ink.strokes[0].points, vec![(100.0, 100.0)],);
+
+        assert!(ink.modified);
+        assert!(ink.pending_erase.is_none());
+    }
 
     #[test]
     fn complete_stroke() {
