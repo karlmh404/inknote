@@ -1,9 +1,181 @@
-use gtk::prelude::*;
+mod document;
+
+use gtk::{gio, glib};
 use sourceview5::prelude::*;
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 const APP_ID: &str = "io.inknote.desktop";
 
-fn main() -> gtk::glib::ExitCode {
+struct Editor {
+    buffer: sourceview5::Buffer,
+    path: RefCell<Option<PathBuf>>,
+    window: glib::WeakRef<gtk::ApplicationWindow>,
+}
+
+impl Editor {
+    fn update_title(&self) {
+        let name = self
+            .path
+            .borrow()
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled".to_string());
+
+        let modified = if self.buffer.is_modified() { " *" } else { "" };
+
+        if let Some(window) = self.window.upgrade() {
+            window.set_title(Some(&format!("{name}{modified} — InkNote")));
+        }
+    }
+
+    fn open_file(&self, path: &Path) {
+        match document::load(path) {
+            Ok(text) => {
+                self.buffer.begin_irreversible_action();
+                self.buffer.set_text(&text);
+                self.buffer.end_irreversible_action();
+
+                self.path.replace(Some(path.to_path_buf()));
+                self.buffer.set_modified(false);
+                self.update_title();
+            }
+            Err(error) => {
+                self.show_error("Could not open file", &error.to_string());
+            }
+        }
+    }
+
+    fn save_file(&self, path: &Path) {
+        let text = self
+            .buffer
+            .text(&self.buffer.start_iter(), &self.buffer.end_iter(), true);
+
+        match document::save(path, text.as_str()) {
+            Ok(()) => {
+                self.path.replace(Some(path.to_path_buf()));
+                self.buffer.set_modified(false);
+                self.update_title();
+            }
+            Err(error) => {
+                self.show_error("Could not save file", &error.to_string());
+            }
+        }
+    }
+
+    fn save(self: &Rc<Self>) {
+        let path = self.path.borrow().clone();
+
+        match path {
+            Some(path) => self.save_file(&path),
+            None => self.choose_file(true),
+        }
+    }
+
+    fn choose_file(self: &Rc<Self>, saving: bool) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+
+        let dialog = gtk::FileDialog::builder()
+            .title(if saving { "Save note" } else { "Open note" })
+            .modal(true)
+            .build();
+
+        if saving {
+            dialog.set_initial_name(Some("Untitled.md"));
+
+            if let Some(path) = self.path.borrow().as_ref() {
+                dialog.set_initial_file(Some(&gio::File::for_path(path)));
+            }
+        }
+
+        let editor = Rc::clone(self);
+
+        let callback = move |result: Result<gio::File, glib::Error>| match result {
+            Ok(file) => {
+                let Some(path) = file.path() else {
+                    editor.show_error("Unsupported location", "Please select a local file.");
+                    return;
+                };
+
+                if saving {
+                    editor.save_file(&path);
+                } else {
+                    editor.open_file(&path);
+                }
+            }
+            Err(error) => {
+                if !dialog_cancelled(&error) {
+                    editor.show_error("File dialog failed", &error.to_string());
+                }
+            }
+        };
+
+        if saving {
+            dialog.save(Some(&window), gio::Cancellable::NONE, callback);
+        } else {
+            dialog.open(Some(&window), gio::Cancellable::NONE, callback);
+        }
+    }
+
+    fn show_error(&self, title: &str, detail: &str) {
+        if let Some(window) = self.window.upgrade() {
+            gtk::AlertDialog::builder()
+                .message(title)
+                .detail(detail)
+                .modal(true)
+                .build()
+                .show(Some(&window));
+        }
+    }
+
+    fn confirm_discard(self: &Rc<Self>, proceed: impl FnOnce() + 'static) {
+        if !self.buffer.is_modified() {
+            proceed();
+            return;
+        }
+
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+
+        let dialog = gtk::AlertDialog::builder()
+            .message("Unsaved changes")
+            .detail("Discard your changes? Cancel to return and save them.")
+            .modal(true)
+            .build();
+
+        dialog.set_buttons(&["Cancel", "Discard"]);
+        dialog.set_cancel_button(0);
+        dialog.set_default_button(0);
+
+        let editor = Rc::clone(self);
+
+        dialog.choose(
+            Some(&window),
+            gio::Cancellable::NONE,
+            move |result| match result {
+                Ok(1) => proceed(),
+                Err(error) if !dialog_cancelled(&error) => {
+                    editor.show_error("Dialog failed", &error.to_string());
+                }
+                _ => {}
+            },
+        );
+    }
+}
+
+fn dialog_cancelled(error: &glib::Error) -> bool {
+    error.matches(gtk::DialogError::Dismissed)
+        || error.matches(gtk::DialogError::Cancelled)
+        || error.matches(gio::IOErrorEnum::Cancelled)
+}
+
+fn main() -> glib::ExitCode {
     let app = gtk::Application::builder().application_id(APP_ID).build();
 
     app.connect_activate(build_ui);
@@ -17,21 +189,31 @@ fn build_ui(app: &gtk::Application) {
         buffer.set_language(Some(&language));
     }
 
-    let editor = sourceview5::View::with_buffer(&buffer);
+    buffer.set_enable_undo(true);
 
-    editor.set_wrap_mode(gtk::WrapMode::WordChar);
-    editor.set_top_margin(24);
-    editor.set_bottom_margin(24);
-    editor.set_left_margin(24);
-    editor.set_right_margin(24);
+    let view = sourceview5::View::with_buffer(&buffer);
 
-    let scroll = gtk::ScrolledWindow::builder().child(&editor).build();
+    view.set_wrap_mode(gtk::WrapMode::WordChar);
+    view.set_top_margin(24);
+    view.set_bottom_margin(24);
+    view.set_left_margin(24);
+    view.set_right_margin(24);
+
+    let scroll = gtk::ScrolledWindow::builder().child(&view).build();
 
     let header = gtk::HeaderBar::new();
 
+    let open_button = gtk::Button::with_label("Open");
+    open_button.set_action_name(Some("win.open"));
+
+    let save_button = gtk::Button::with_label("Save");
+    save_button.set_action_name(Some("win.save"));
+
+    header.pack_start(&open_button);
+    header.pack_end(&save_button);
+
     let window = gtk::ApplicationWindow::builder()
         .application(app)
-        .title("InkNote")
         .default_width(800)
         .default_height(600)
         .child(&scroll)
@@ -39,6 +221,88 @@ fn build_ui(app: &gtk::Application) {
 
     window.set_titlebar(Some(&header));
 
+    let editor = Rc::new(Editor {
+        buffer,
+        path: RefCell::new(None),
+        window: window.downgrade(),
+    });
+
+    {
+        let weak = Rc::downgrade(&editor);
+
+        editor.buffer.connect_modified_changed(move |_| {
+            if let Some(editor) = weak.upgrade() {
+                editor.update_title();
+            }
+        });
+    }
+
+    {
+        let editor = Rc::clone(&editor);
+
+        add_action(&window, "open", move || {
+            let next = Rc::clone(&editor);
+
+            editor.confirm_discard(move || {
+                next.choose_file(false);
+            });
+        });
+    }
+
+    {
+        let editor = Rc::clone(&editor);
+
+        add_action(&window, "save", move || {
+            editor.save();
+        });
+    }
+
+    {
+        let editor = Rc::clone(&editor);
+
+        add_action(&window, "save-as", move || {
+            editor.choose_file(true);
+        });
+    }
+
+    {
+        let editor = Rc::clone(&editor);
+
+        window.connect_close_request(move |window| {
+            if !editor.buffer.is_modified() {
+                return glib::Propagation::Proceed;
+            }
+
+            let next = Rc::clone(&editor);
+            let window = window.downgrade();
+
+            editor.confirm_discard(move || {
+                if let Some(window) = window.upgrade() {
+                    next.buffer.set_modified(false);
+                    window.close();
+                }
+            });
+
+            glib::Propagation::Stop
+        });
+    }
+
+    app.set_accels_for_action("win.open", &["<Control>o"]);
+    app.set_accels_for_action("win.save", &["<Control>s"]);
+    app.set_accels_for_action("win.save-as", &["<Control><Shift>s"]);
+
+    editor.update_title();
+
     window.present();
-    editor.grab_focus();
+    view.grab_focus();
+}
+
+fn add_action(window: &gtk::ApplicationWindow, name: &str, callback: impl Fn() + 'static) {
+    let action = gio::SimpleAction::new(name, None);
+
+    action.connect_activate(move |_, _| {
+        callback();
+    });
+
+    window.add_action(&action);
 }
