@@ -1,4 +1,7 @@
 mod document;
+mod ink;
+
+use ink::InkLayer;
 
 use gtk::{gio, glib};
 use sourceview5::prelude::*;
@@ -13,6 +16,7 @@ struct Editor {
     buffer: sourceview5::Buffer,
     path: RefCell<Option<PathBuf>>,
     window: glib::WeakRef<gtk::ApplicationWindow>,
+    ink: InkLayer,
 }
 
 impl Editor {
@@ -35,6 +39,7 @@ impl Editor {
     fn open_file(&self, path: &Path) {
         match document::load(path) {
             Ok(text) => {
+                self.ink.clear();
                 self.buffer.begin_irreversible_action();
                 self.buffer.set_text(&text);
                 self.buffer.end_irreversible_action();
@@ -134,7 +139,7 @@ impl Editor {
     }
 
     fn confirm_discard(self: &Rc<Self>, proceed: impl FnOnce() + 'static) {
-        if !self.buffer.is_modified() {
+        if !self.buffer.is_modified() && !self.ink.has_ink() {
             proceed();
             return;
         }
@@ -145,7 +150,7 @@ impl Editor {
 
         let dialog = gtk::AlertDialog::builder()
             .message("Unsaved changes")
-            .detail("Discard your changes? Cancel to return and save them.")
+            .detail("Discard unsaved content? Drawings are temporary in this version.")
             .modal(true)
             .build();
 
@@ -201,6 +206,8 @@ fn build_ui(app: &gtk::Application) {
 
     let scroll = gtk::ScrolledWindow::builder().child(&view).build();
 
+    let ink = InkLayer::new(&scroll);
+
     let header = gtk::HeaderBar::new();
 
     let open_button = gtk::Button::with_label("Open");
@@ -209,14 +216,22 @@ fn build_ui(app: &gtk::Application) {
     let save_button = gtk::Button::with_label("Save");
     save_button.set_action_name(Some("win.save"));
 
+    let draw_button = gtk::ToggleButton::with_label("Draw (temporary)");
+
+    let undo_ink_button = gtk::Button::with_label("Undo ink");
+
+    draw_button.set_tooltip_text(Some("Draw anywhere. Ink is not saved in this version."));
+
     header.pack_start(&open_button);
+    header.pack_start(&draw_button);
+    header.pack_start(&undo_ink_button);
     header.pack_end(&save_button);
 
     let window = gtk::ApplicationWindow::builder()
         .application(app)
         .default_width(800)
         .default_height(600)
-        .child(&scroll)
+        .child(ink.widget())
         .build();
 
     window.set_titlebar(Some(&header));
@@ -225,7 +240,33 @@ fn build_ui(app: &gtk::Application) {
         buffer,
         path: RefCell::new(None),
         window: window.downgrade(),
+        ink,
     });
+
+    {
+        let editor = Rc::clone(&editor);
+        let view = view.clone();
+
+        draw_button.connect_toggled(move |button| {
+            let drawing = button.is_active();
+
+            editor.ink.set_drawing(drawing);
+            view.set_editable(!drawing);
+            view.set_cursor_visible(!drawing);
+
+            if !drawing {
+                view.grab_focus();
+            }
+        });
+    }
+
+    {
+        let editor = Rc::clone(&editor);
+
+        undo_ink_button.connect_clicked(move |_| {
+            editor.ink.undo();
+        });
+    }
 
     {
         let weak = Rc::downgrade(&editor);
@@ -269,7 +310,7 @@ fn build_ui(app: &gtk::Application) {
         let editor = Rc::clone(&editor);
 
         window.connect_close_request(move |window| {
-            if !editor.buffer.is_modified() {
+            if !editor.buffer.is_modified() && !editor.ink.has_ink() {
                 return glib::Propagation::Proceed;
             }
 
@@ -278,6 +319,7 @@ fn build_ui(app: &gtk::Application) {
 
             editor.confirm_discard(move || {
                 if let Some(window) = window.upgrade() {
+                    next.ink.clear();
                     next.buffer.set_modified(false);
                     window.close();
                 }
