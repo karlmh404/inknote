@@ -29,7 +29,11 @@ impl Editor {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Untitled".to_string());
 
-        let modified = if self.buffer.is_modified() { " *" } else { "" };
+        let modified = if self.buffer.is_modified() || self.ink.is_modified() {
+            " *"
+        } else {
+            ""
+        };
 
         if let Some(window) = self.window.upgrade() {
             window.set_title(Some(&format!("{name}{modified} — InkNote")));
@@ -37,12 +41,12 @@ impl Editor {
     }
 
     fn open_file(&self, path: &Path) {
-        match document::load(path) {
-            Ok(text) => {
-                self.ink.clear();
+        match ink::storage::load_note(path) {
+            Ok((text, strokes)) => {
                 self.buffer.begin_irreversible_action();
                 self.buffer.set_text(&text);
                 self.buffer.end_irreversible_action();
+                self.ink.load(strokes);
 
                 self.path.replace(Some(path.to_path_buf()));
                 self.buffer.set_modified(false);
@@ -59,8 +63,11 @@ impl Editor {
             .buffer
             .text(&self.buffer.start_iter(), &self.buffer.end_iter(), true);
 
-        match document::save(path, text.as_str()) {
+        let strokes = self.ink.strokes();
+
+        match ink::storage::save_note(path, text.as_str(), &strokes) {
             Ok(()) => {
+                self.ink.mark_saved();
                 self.path.replace(Some(path.to_path_buf()));
                 self.buffer.set_modified(false);
                 self.update_title();
@@ -139,7 +146,7 @@ impl Editor {
     }
 
     fn confirm_discard(self: &Rc<Self>, proceed: impl FnOnce() + 'static) {
-        if !self.buffer.is_modified() && !self.ink.has_ink() {
+        if !self.buffer.is_modified() && !self.ink.is_modified() {
             proceed();
             return;
         }
@@ -150,7 +157,7 @@ impl Editor {
 
         let dialog = gtk::AlertDialog::builder()
             .message("Unsaved changes")
-            .detail("Discard unsaved content? Drawings are temporary in this version.")
+            .detail("Discard unsaved changes to text or drawings?")
             .modal(true)
             .build();
 
@@ -216,11 +223,11 @@ fn build_ui(app: &gtk::Application) {
     let save_button = gtk::Button::with_label("Save");
     save_button.set_action_name(Some("win.save"));
 
-    let draw_button = gtk::ToggleButton::with_label("Draw (temporary)");
+    let draw_button = gtk::ToggleButton::with_label("Draw");
 
     let undo_ink_button = gtk::Button::with_label("Undo ink");
 
-    draw_button.set_tooltip_text(Some("Draw anywhere. Ink is not saved in this version."));
+    draw_button.set_tooltip_text(Some("Draw anywhere. Save to preserve your drawings."));
 
     header.pack_start(&open_button);
     header.pack_start(&draw_button);
@@ -310,7 +317,7 @@ fn build_ui(app: &gtk::Application) {
         let editor = Rc::clone(&editor);
 
         window.connect_close_request(move |window| {
-            if !editor.buffer.is_modified() && !editor.ink.has_ink() {
+            if !editor.buffer.is_modified() && !editor.ink.is_modified() {
                 return glib::Propagation::Proceed;
             }
 
@@ -332,6 +339,16 @@ fn build_ui(app: &gtk::Application) {
     app.set_accels_for_action("win.open", &["<Control>o"]);
     app.set_accels_for_action("win.save", &["<Control>s"]);
     app.set_accels_for_action("win.save-as", &["<Control><Shift>s"]);
+
+    {
+        let weak = Rc::downgrade(&editor);
+
+        editor.ink.connect_changed(move || {
+            if let Some(editor) = weak.upgrade() {
+                editor.update_title();
+            }
+        });
+    }
 
     editor.update_title();
 

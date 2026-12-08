@@ -1,3 +1,4 @@
+pub(crate) mod storage;
 mod touch;
 
 use gtk::cairo;
@@ -8,12 +9,26 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 type Point = (f64, f64);
-type Stroke = Vec<Point>;
+pub(crate) type Stroke = Vec<Point>;
+
+type ChangeHandler = Box<dyn Fn()>;
+
+#[derive(Clone, Default)]
+struct ChangeSignal(Rc<RefCell<Option<ChangeHandler>>>);
+
+impl ChangeSignal {
+    fn emit(&self) {
+        if let Some(callback) = self.0.borrow().as_ref() {
+            callback();
+        }
+    }
+}
 
 #[derive(Default)]
 struct Ink {
     strokes: Vec<Stroke>,
     active: Option<Stroke>,
+    modified: bool,
 }
 
 impl Ink {
@@ -32,6 +47,7 @@ impl Ink {
     fn finish(&mut self) {
         if let Some(stroke) = self.active.take() {
             self.strokes.push(stroke);
+            self.modified = true;
         }
     }
 
@@ -40,11 +56,12 @@ impl Ink {
     }
 
     fn undo(&mut self) {
-        if self.active.take().is_none() {
-            self.strokes.pop();
+        if self.active.take().is_none() && self.strokes.pop().is_some() {
+            self.modified = true;
         }
     }
 
+    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.strokes.is_empty() && self.active.is_none()
     }
@@ -55,11 +72,13 @@ pub struct InkLayer {
     canvas: gtk::DrawingArea,
     ink: Rc<RefCell<Ink>>,
     touch: TouchInput,
+    changed: ChangeSignal,
 }
 
 impl InkLayer {
     pub fn new(scroll: &gtk::ScrolledWindow) -> Self {
         let ink = Rc::new(RefCell::new(Ink::default()));
+        let changed = ChangeSignal::default();
         let adjustment = scroll.vadjustment();
 
         scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::External);
@@ -147,6 +166,8 @@ impl InkLayer {
             let canvas = canvas.downgrade();
             let adjustment = adjustment.clone();
 
+            let changed = changed.clone();
+
             drag.connect_drag_end(move |gesture, dx, dy| {
                 let mut ink = ink.borrow_mut();
 
@@ -155,6 +176,8 @@ impl InkLayer {
                 }
 
                 ink.finish();
+                drop(ink);
+                changed.emit();
 
                 if let Some(canvas) = canvas.upgrade() {
                     canvas.queue_draw();
@@ -178,13 +201,14 @@ impl InkLayer {
         drag.set_propagation_phase(gtk::PropagationPhase::Bubble);
         canvas.add_controller(drag);
 
-        let touch = TouchInput::new(&canvas, &adjustment, &ink);
+        let touch = TouchInput::new(&canvas, &adjustment, &ink, &changed);
 
         Self {
             page,
             canvas,
             ink,
             touch,
+            changed,
         }
     }
 
@@ -205,16 +229,45 @@ impl InkLayer {
     pub fn undo(&self) {
         self.ink.borrow_mut().undo();
         self.canvas.queue_draw();
+        self.changed.emit();
     }
 
     pub fn clear(&self) {
         self.touch.reset();
         *self.ink.borrow_mut() = Ink::default();
         self.canvas.queue_draw();
+        self.changed.emit();
     }
 
-    pub fn has_ink(&self) -> bool {
-        !self.ink.borrow().is_empty()
+    pub fn is_modified(&self) -> bool {
+        let ink = self.ink.borrow();
+        ink.modified || ink.active.is_some()
+    }
+
+    pub fn strokes(&self) -> Vec<Stroke> {
+        self.ink.borrow().strokes.clone()
+    }
+
+    pub fn load(&self, strokes: Vec<Stroke>) {
+        self.touch.reset();
+
+        *self.ink.borrow_mut() = Ink {
+            strokes,
+            active: None,
+            modified: false,
+        };
+
+        self.canvas.queue_draw();
+        self.changed.emit();
+    }
+
+    pub fn mark_saved(&self) {
+        self.ink.borrow_mut().modified = false;
+        self.changed.emit();
+    }
+
+    pub fn connect_changed(&self, callback: impl Fn() + 'static) {
+        *self.changed.0.borrow_mut() = Some(Box::new(callback));
     }
 }
 

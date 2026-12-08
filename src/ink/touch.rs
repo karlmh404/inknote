@@ -1,4 +1,4 @@
-use super::{Ink, Point};
+use super::{ChangeSignal, Ink, Point};
 
 use gtk::prelude::*;
 use gtk::{gdk, glib, graphene};
@@ -90,6 +90,7 @@ impl TouchInput {
         canvas: &gtk::DrawingArea,
         adjustment: &gtk::Adjustment,
         ink: &Rc<RefCell<Ink>>,
+        changed: &ChangeSignal,
     ) -> Self {
         let state = Rc::new(RefCell::new(TouchSession::new()));
 
@@ -102,6 +103,7 @@ impl TouchInput {
             let ink = Rc::clone(ink);
             let adjustment = adjustment.clone();
             let canvas = canvas.downgrade();
+            let changed = changed.clone();
 
             controller.connect_event(move |_, event| {
                 use gdk::EventType::*;
@@ -157,6 +159,13 @@ impl TouchInput {
                     }
 
                     _ => {}
+                }
+
+                drop(ink);
+                drop(state);
+
+                if matches!(kind, TouchEnd | TouchCancel) {
+                    changed.emit();
                 }
 
                 canvas.queue_draw();
