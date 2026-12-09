@@ -3,6 +3,7 @@ mod document;
 mod ink;
 mod navigation;
 mod notebook;
+mod pdf_export;
 mod recovery;
 mod settings;
 mod ui;
@@ -414,6 +415,14 @@ impl Editor {
             && let Some(path) = settings::restorable_note(&root, note)
         {
             self.open_file(&path);
+        }
+    }
+
+    fn persist_current_workspace(&self) {
+        if let Some(window) = self.window.upgrade() {
+            let sidebar_width = settings::load().unwrap_or_default().sidebar_width;
+
+            self.save_workspace(&window, sidebar_width);
         }
     }
 
@@ -836,6 +845,7 @@ impl Editor {
                 self.buffer.set_modified(false);
                 self.clear_recovery();
                 self.update_title();
+                self.persist_current_workspace();
             }
             Err(error) => {
                 self.show_error("Could not open file", &error.to_string());
@@ -1308,6 +1318,156 @@ fn build_ui(app: &gtk::Application) {
         autosave_baseline: RefCell::new(None),
         recovered_from: RefCell::new(None),
     });
+
+    {
+        let export_pdf = gtk::Button::from_icon_name("document-print-symbolic");
+
+        export_pdf.set_size_request(44, 44);
+        export_pdf.add_css_class("ink-header-action");
+        export_pdf.set_tooltip_text(Some("Export PDF with handwriting"));
+
+        header.pack_end(&export_pdf);
+
+        let weak = Rc::downgrade(&editor);
+        let adjustment = scroll.vadjustment();
+        let pen = pen_button.clone();
+
+        export_pdf.connect_clicked(move |_| {
+            let Some(editor) = weak.upgrade() else {
+                return;
+            };
+
+            let Some(window) = editor.window.upgrade() else {
+                return;
+            };
+
+            if editor.ink.has_active_stroke() {
+                return;
+            }
+
+            let name = editor
+                .path
+                .borrow()
+                .as_ref()
+                .and_then(|path| path.file_stem())
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Untitled".into());
+
+            let dialog = gtk::FileDialog::builder()
+                .title("Export PDF")
+                .initial_name(format!("{name}.pdf"))
+                .modal(true)
+                .build();
+
+            let weak = Rc::downgrade(&editor);
+            let adjustment = adjustment.clone();
+            let pen = pen.clone();
+
+            dialog.save(Some(&window), gio::Cancellable::NONE, move |result| {
+                let Some(editor) = weak.upgrade() else {
+                    return;
+                };
+
+                let file = match result {
+                    Ok(file) => file,
+                    Err(error) if !dialog_cancelled(&error) => {
+                        editor.show_error("PDF export failed", &error.to_string());
+                        return;
+                    }
+                    _ => return,
+                };
+
+                let Some(path) = file.path() else {
+                    editor.show_error("Unsupported location", "Choose a local PDF file.");
+                    return;
+                };
+
+                if !path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+                {
+                    editor.show_error("Invalid filename", "Use a filename ending in .pdf.");
+                    return;
+                }
+
+                let same_file = editor.path.borrow().as_ref().is_some_and(|current| {
+                    current == &path
+                        || current
+                            .canonicalize()
+                            .ok()
+                            .zip(path.canonicalize().ok())
+                            .is_some_and(|(a, b)| a == b)
+                });
+
+                if same_file {
+                    editor.show_error(
+                        "Invalid export destination",
+                        "Export cannot overwrite the current note.",
+                    );
+                    return;
+                }
+
+                let Some(window) = editor.window.upgrade() else {
+                    return;
+                };
+
+                // Render Markdown without an active
+                // text cursor or selection outline.
+                pen.set_active(true);
+
+                let Some(document) = editor.ink.widget().first_child() else {
+                    return;
+                };
+
+                let progress = gtk::Window::builder()
+                    .title("Exporting PDF")
+                    .transient_for(&window)
+                    .modal(true)
+                    .destroy_with_parent(true)
+                    .deletable(false)
+                    .resizable(false)
+                    .default_width(300)
+                    .build();
+
+                let content = gtk::Box::new(gtk::Orientation::Vertical, 16);
+
+                content.set_margin_top(24);
+                content.set_margin_bottom(24);
+                content.set_margin_start(24);
+                content.set_margin_end(24);
+
+                let spinner = gtk::Spinner::new();
+                spinner.set_size_request(32, 32);
+                spinner.start();
+
+                content.append(&spinner);
+                content.append(&gtk::Label::new(Some("Exporting document…")));
+
+                progress.set_child(Some(&content));
+                progress.present();
+
+                let adjustment = adjustment.clone();
+
+                glib::MainContext::default().spawn_local(async move {
+                    let result = pdf_export::capture(&document, &adjustment).await;
+
+                    progress.close();
+
+                    match result {
+                        Ok(bytes) => {
+                            if let Err(error) = std::fs::write(&path, bytes) {
+                                editor.show_error("PDF export failed", &error.to_string());
+                            }
+                        }
+                        Err(error) => {
+                            editor.show_error("PDF export failed", &error);
+                        }
+                    }
+                });
+            });
+        });
+    }
 
     {
         let export = gtk::Button::from_icon_name("document-send-symbolic");

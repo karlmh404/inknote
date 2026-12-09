@@ -490,6 +490,7 @@ dependencies = [
 name = "inknote"
 version = "0.1.0"
 dependencies = [
+ "cairo-rs",
  "gtk4",
  "pangocairo",
  "pulldown-cmark",

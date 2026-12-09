@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+cairo-rs = { version = "0.22", features = ["pdf"] }
 syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
 pangocairo = "0.22"
 pulldown-cmark = { version = "0.13", default-features = false }
