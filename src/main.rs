@@ -1,6 +1,7 @@
 mod autosave;
 mod document;
 mod ink;
+mod navigation;
 mod notebook;
 mod recovery;
 mod settings;
@@ -1293,6 +1294,7 @@ fn build_ui(app: &gtk::Application) {
         .build();
 
     window.set_titlebar(Some(&header));
+    navigation::install(&window, &header, &view);
 
     let editor = Rc::new(Editor {
         buffer,
@@ -1306,6 +1308,89 @@ fn build_ui(app: &gtk::Application) {
         autosave_baseline: RefCell::new(None),
         recovered_from: RefCell::new(None),
     });
+
+    {
+        let export = gtk::Button::from_icon_name("document-send-symbolic");
+
+        export.set_size_request(44, 44);
+        export.set_tooltip_text(Some("Export Markdown"));
+        export.add_css_class("ink-header-action");
+
+        header.pack_end(&export);
+
+        let weak = Rc::downgrade(&editor);
+
+        export.connect_clicked(move |_| {
+            let Some(editor) = weak.upgrade() else {
+                return;
+            };
+
+            let Some(window) = editor.window.upgrade() else {
+                return;
+            };
+
+            let source = editor
+                .buffer
+                .text(&editor.buffer.start_iter(), &editor.buffer.end_iter(), true)
+                .to_string();
+
+            let name = editor
+                .path
+                .borrow()
+                .as_ref()
+                .and_then(|path| path.file_stem())
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Untitled".into());
+
+            let dialog = gtk::FileDialog::builder()
+                .title("Export Markdown — text only")
+                .initial_name(format!("{name}-export.md"))
+                .modal(true)
+                .build();
+
+            let weak = Rc::downgrade(&editor);
+
+            dialog.save(Some(&window), gio::Cancellable::NONE, move |result| {
+                let Some(editor) = weak.upgrade() else {
+                    return;
+                };
+
+                match result {
+                    Ok(file) => {
+                        let Some(path) = file.path() else {
+                            editor.show_error("Unsupported location", "Choose a local file.");
+                            return;
+                        };
+
+                        let same_file = editor.path.borrow().as_ref().is_some_and(|current| {
+                            current == &path
+                                || current
+                                    .canonicalize()
+                                    .ok()
+                                    .zip(path.canonicalize().ok())
+                                    .is_some_and(|(a, b)| a == b)
+                        });
+
+                        if same_file {
+                            editor.show_error(
+                                "Choose another filename",
+                                "Export must not overwrite the current note.",
+                            );
+                            return;
+                        }
+
+                        if let Err(error) = std::fs::write(&path, &source) {
+                            editor.show_error("Export failed", &error.to_string());
+                        }
+                    }
+                    Err(error) if !dialog_cancelled(&error) => {
+                        editor.show_error("Export failed", &error.to_string());
+                    }
+                    _ => {}
+                }
+            });
+        });
+    }
 
     for (label, icon, action) in [
         (
