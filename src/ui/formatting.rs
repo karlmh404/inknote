@@ -107,6 +107,194 @@ pub(crate) fn install(
     });
 
     workspace.append(&toolbar);
+
+    install_list_continuation(view);
+}
+
+// Automatic Markdown list continuation.
+
+fn list_prefix(line: &str) -> Option<(usize, String)> {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    let indentation = &line[..line.len() - trimmed.len()];
+    let bytes = trimmed.as_bytes();
+
+    let (marker_length, next_marker) = match bytes.first().copied() {
+        Some(b'-' | b'*' | b'+') => (1, trimmed[..1].to_owned()),
+
+        Some(b'0'..=b'9') => {
+            let digits = bytes
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+
+            if digits > 9 {
+                return None;
+            }
+
+            let separator = bytes.get(digits).copied()?;
+
+            if !matches!(separator, b'.' | b')') {
+                return None;
+            }
+
+            let number = trimmed[..digits].parse::<u32>().ok()?;
+            let next = number.checked_add(1)?;
+
+            if next > 999_999_999 {
+                return None;
+            }
+
+            (digits + 1, format!("{next}{}", char::from(separator)))
+        }
+
+        _ => return None,
+    };
+
+    let rest = &trimmed[marker_length..];
+
+    if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+
+    let body = rest.trim_start_matches([' ', '\t']);
+    let mut end = line.len() - body.len();
+    let mut next = format!("{indentation}{next_marker} ");
+
+    // Checked tasks always produce a new unchecked task.
+    for marker in ["[ ]", "[x]", "[X]"] {
+        if let Some(after) = body.strip_prefix(marker)
+            && (after.is_empty() || after.starts_with([' ', '\t']))
+        {
+            end = line.len() - after.trim_start_matches([' ', '\t']).len();
+
+            next.push_str("[ ] ");
+            break;
+        }
+    }
+
+    Some((end, next))
+}
+
+fn literal_markdown(text: &str, position: usize) -> bool {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+
+    Parser::new_ext(text, Options::ENABLE_TASKLISTS)
+        .into_offset_iter()
+        .any(|(event, range)| {
+            range.contains(&position)
+                && matches!(event, Event::Start(Tag::CodeBlock(_)) | Event::Rule)
+        })
+}
+
+fn continue_list(view: &sourceview5::View) -> bool {
+    if !view.is_editable() {
+        return false;
+    }
+
+    let buffer = view.buffer();
+
+    // Preserve native behaviour when replacing a selection.
+    if buffer.selection_bounds().is_some() {
+        return false;
+    }
+
+    let mut cursor = buffer.iter_at_offset(buffer.cursor_position());
+
+    let Some(mut start) = buffer.iter_at_line(cursor.line()) else {
+        return false;
+    };
+
+    let mut end = start;
+
+    if !end.ends_line() {
+        end.forward_to_line_end();
+    }
+
+    let line = buffer.text(&start, &end, true);
+
+    let Some((prefix_end, next_prefix)) = list_prefix(line.as_str()) else {
+        return false;
+    };
+
+    // The prefix contains ASCII characters only.
+    if cursor.line_offset() < prefix_end as i32 {
+        return false;
+    }
+
+    // Avoid parsing very large documents on the P8.
+    if buffer.char_count() > 262_144 {
+        return false;
+    }
+
+    let document = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+
+    if document.len() > 256 * 1024 {
+        return false;
+    }
+
+    let preceding = buffer.text(&buffer.start_iter(), &start, true);
+
+    let indentation = line.len() - line.trim_start_matches([' ', '\t']).len();
+
+    if literal_markdown(document.as_str(), preceding.len() + indentation) {
+        return false;
+    }
+
+    let empty = line[prefix_end..].trim().is_empty();
+
+    // One Enter operation must correspond to one undo action.
+    buffer.begin_user_action();
+
+    if empty {
+        buffer.delete(&mut start, &mut end);
+        buffer.place_cursor(&start);
+    } else {
+        buffer.insert(&mut cursor, &format!("\n{next_prefix}"));
+
+        buffer.place_cursor(&cursor);
+    }
+
+    buffer.end_user_action();
+
+    let mut position = buffer.iter_at_offset(buffer.cursor_position());
+
+    view.scroll_to_iter(&mut position, 0.0, false, 0.0, 0.0);
+
+    true
+}
+
+fn install_list_continuation(view: &sourceview5::View) {
+    use gtk::gdk::{Key, ModifierType};
+    use gtk::glib::Propagation;
+
+    let keys = gtk::EventControllerKey::new();
+
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+
+    let weak = view.downgrade();
+
+    keys.connect_key_pressed(move |_, key, _, modifiers| {
+        if !matches!(key, Key::Return | Key::KP_Enter)
+            || modifiers.intersects(
+                ModifierType::SHIFT_MASK
+                    | ModifierType::CONTROL_MASK
+                    | ModifierType::ALT_MASK
+                    | ModifierType::SUPER_MASK,
+            )
+        {
+            return Propagation::Proceed;
+        }
+
+        if let Some(view) = weak.upgrade()
+            && continue_list(&view)
+        {
+            return Propagation::Stop;
+        }
+
+        Propagation::Proceed
+    });
+
+    view.add_controller(keys);
 }
 
 fn wrap_selection(buffer: &gtk::TextBuffer, marker: &str) {
@@ -225,6 +413,73 @@ fn format_lines(buffer: &gtk::TextBuffer, block: Block) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continues_unordered_lists() {
+        for marker in ["-", "*", "+"] {
+            let line = format!("{marker} Physics");
+
+            assert_eq!(list_prefix(&line), Some((2, format!("{marker} "))),);
+        }
+    }
+
+    #[test]
+    fn continues_numbered_lists() {
+        assert_eq!(list_prefix("1. Introduction"), Some((3, "2. ".into())),);
+
+        assert_eq!(list_prefix("19. Conclusion"), Some((4, "20. ".into())),);
+
+        assert_eq!(list_prefix("9) Example"), Some((3, "10) ".into())),);
+    }
+
+    #[test]
+    fn continues_checklists_unchecked() {
+        for marker in ["[ ]", "[x]", "[X]"] {
+            let line = format!("- {marker} Revision");
+
+            assert_eq!(list_prefix(&line), Some((6, "- [ ] ".into())),);
+        }
+    }
+
+    #[test]
+    fn continuation_preserves_indentation() {
+        assert_eq!(list_prefix("  - Nested item"), Some((4, "  - ".into())),);
+
+        assert_eq!(list_prefix("\t2. Nested item"), Some((4, "\t3. ".into())),);
+    }
+
+    #[test]
+    fn continuation_supports_unicode() {
+        assert_eq!(list_prefix("- Échantillonnage"), Some((2, "- ".into())),);
+
+        assert_eq!(list_prefix("1. العربية"), Some((3, "2. ".into())),);
+    }
+
+    #[test]
+    fn recognizes_empty_list_items() {
+        for line in ["- ", "1. ", "- [ ] ", "  + "] {
+            let (end, _) = list_prefix(line).unwrap();
+
+            assert!(line[end..].trim().is_empty());
+        }
+    }
+
+    #[test]
+    fn continuation_preserves_normal_paragraphs() {
+        for line in ["Ordinary text", "# Heading", "42 apples", "-word", "12.5"] {
+            assert!(list_prefix(line).is_none());
+        }
+    }
+
+    #[test]
+    fn continuation_ignores_code_blocks() {
+        let text = "```\n- example\n```\n";
+
+        assert!(literal_markdown(text, text.find("- example").unwrap(),));
+
+        assert!(!literal_markdown("- example", 0));
+        assert!(literal_markdown("- - -", 0));
+    }
 
     #[test]
     fn recognizes_heading_prefixes() {
