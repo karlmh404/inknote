@@ -86,99 +86,177 @@ impl Editor {
         });
     }
 
-    fn rename(&self, folder: bool) {
+    fn file_actions_ready(&self) -> bool {
         if self.buffer.is_modified() || self.ink.is_modified() {
             self.show_error(
                 "Unsaved changes",
-                "Save your note before renaming files or folders.",
+                "Save your note before modifying files or folders.",
             );
-            return;
+            return false;
         }
 
-        let current = self.path.borrow().clone();
+        true
+    }
 
-        let result = if folder {
-            let previous = self.notebook.folder();
+    fn affected_path(&self, entry: &notebook::Entry) -> Option<PathBuf> {
+        let current = self.path.borrow();
+        let current = current.as_ref()?;
 
-            let relative = match (&current, &previous) {
-                (Some(path), Some(previous)) => path
-                    .strip_prefix(previous)
-                    .map(Path::to_path_buf)
-                    .ok()
-                    .or_else(|| {
-                        let canonical = std::fs::canonicalize(path).ok()?;
-                        canonical.strip_prefix(previous).map(Path::to_path_buf).ok()
-                    }),
-                _ => None,
-            };
-
-            self.notebook
-                .rename_folder()
-                .map(|target| relative.map(|path| target.join(path)))
-        } else {
-            match current {
-                Some(path) => self.notebook.rename_note(&path).map(Some),
-                None => {
-                    self.show_error("No saved note", "Open or save a note before renaming it.");
-                    return;
-                }
+        let relative = |path: &Path| {
+            if entry.is_folder() {
+                path.strip_prefix(entry.path()).ok().map(Path::to_path_buf)
+            } else {
+                (path == entry.path()).then(PathBuf::new)
             }
         };
 
-        match result {
-            Ok(Some(path)) => {
-                if let Some((previous, _)) = self.autosave_baseline.borrow_mut().as_mut() {
-                    *previous = path.clone();
-                }
+        relative(current).or_else(|| {
+            let canonical = std::fs::canonicalize(current).ok()?;
+            relative(&canonical)
+        })
+    }
 
-                self.path.replace(Some(path));
-                self.update_title();
+    fn request_rename(self: &Rc<Self>, entry: notebook::Entry) {
+        if !self.file_actions_ready() {
+            return;
+        }
+
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+
+        let dialog = gtk::Window::builder()
+            .title("Rename")
+            .transient_for(&window)
+            .modal(true)
+            .resizable(false)
+            .default_width(320)
+            .build();
+
+        let form = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        form.set_margin_top(16);
+        form.set_margin_bottom(16);
+        form.set_margin_start(16);
+        form.set_margin_end(16);
+
+        let name = gtk::Entry::new();
+        name.set_placeholder_text(Some("New name"));
+
+        let original = if entry.is_folder() {
+            entry.path().file_name()
+        } else {
+            entry.path().file_stem()
+        };
+
+        if let Some(original) = original {
+            name.set_text(&original.to_string_lossy());
+        }
+
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        buttons.set_halign(gtk::Align::End);
+
+        let cancel = gtk::Button::with_label("Cancel");
+        let apply = gtk::Button::with_label("Rename");
+
+        apply.add_css_class("suggested-action");
+
+        buttons.append(&cancel);
+        buttons.append(&apply);
+
+        form.append(&name);
+        form.append(&buttons);
+
+        dialog.set_child(Some(&form));
+
+        let weak_dialog = dialog.downgrade();
+
+        cancel.connect_clicked(move |_| {
+            if let Some(dialog) = weak_dialog.upgrade() {
+                dialog.close();
             }
-            Ok(None) => {}
+        });
+
+        let weak_dialog = dialog.downgrade();
+        let weak_name = name.downgrade();
+        let weak_editor = Rc::downgrade(self);
+
+        apply.connect_clicked(move |_| {
+            let (Some(dialog), Some(name), Some(editor)) = (
+                weak_dialog.upgrade(),
+                weak_name.upgrade(),
+                weak_editor.upgrade(),
+            ) else {
+                return;
+            };
+
+            let value = name.text();
+            dialog.close();
+
+            editor.rename_entry(&entry, value.as_str());
+        });
+
+        let weak_apply = apply.downgrade();
+
+        name.connect_activate(move |_| {
+            if let Some(apply) = weak_apply.upgrade() {
+                apply.emit_clicked();
+            }
+        });
+
+        dialog.present();
+        name.grab_focus();
+        name.select_region(0, -1);
+    }
+
+    fn rename_entry(&self, entry: &notebook::Entry, name: &str) {
+        if !self.file_actions_ready() {
+            return;
+        }
+
+        let relative = self.affected_path(entry);
+
+        match self.notebook.rename_entry(entry, name) {
+            Ok(target) => {
+                if let Some(relative) = relative {
+                    let path = if entry.is_folder() {
+                        target.join(relative)
+                    } else {
+                        target
+                    };
+
+                    if let Some((previous, _)) = self.autosave_baseline.borrow_mut().as_mut() {
+                        *previous = path.clone();
+                    }
+
+                    self.path.replace(Some(path));
+                    self.update_title();
+                }
+            }
             Err(error) => {
                 self.show_error("Cannot rename", &error.to_string());
             }
         }
     }
 
-    fn request_trash(self: &Rc<Self>, folder: bool) {
-        if self.buffer.is_modified() || self.ink.is_modified() {
-            self.show_error(
-                "Unsaved changes",
-                "Save your note before moving files to Trash.",
-            );
+    fn request_trash(self: &Rc<Self>, entry: notebook::Entry) {
+        if !self.file_actions_ready() {
             return;
         }
-
-        let target = if folder {
-            self.notebook.folder()
-        } else {
-            self.path.borrow().clone()
-        };
-
-        let Some(target) = target else {
-            self.show_error(
-                "Nothing selected",
-                "Open a saved note or notebook folder first.",
-            );
-            return;
-        };
 
         let Some(window) = self.window.upgrade() else {
             return;
         };
 
-        let name = target
+        let name = entry
+            .path()
             .file_name()
-            .unwrap_or(target.as_os_str())
+            .unwrap_or(entry.path().as_os_str())
             .to_string_lossy();
 
-        let detail = if folder {
+        let detail = if entry.is_folder() {
             format!("Move {name} and all its contents to the system Trash?")
         } else {
-            format!(
-                "Move {name} to the system Trash?                  Its drawings will be kept with it."
-            )
+            format!("Move {name} and its drawings to the system Trash?")
         };
 
         let dialog = gtk::AlertDialog::builder()
@@ -197,7 +275,7 @@ impl Editor {
             Some(&window),
             gio::Cancellable::NONE,
             move |result| match result {
-                Ok(1) => editor.trash_target(&target, folder),
+                Ok(1) => editor.trash_target(&entry),
                 Err(error) if !dialog_cancelled(&error) => {
                     editor.show_error("Confirmation failed", &error.to_string());
                 }
@@ -206,32 +284,14 @@ impl Editor {
         );
     }
 
-    fn trash_target(&self, target: &Path, folder: bool) {
-        if self.buffer.is_modified() || self.ink.is_modified() {
-            self.show_error("Unsaved changes", "Save your changes before continuing.");
+    fn trash_target(&self, entry: &notebook::Entry) {
+        if !self.file_actions_ready() {
             return;
         }
 
-        let current = self.path.borrow().clone();
+        let close_note = self.affected_path(entry).is_some();
 
-        let close_note = current.as_ref().is_some_and(|path| {
-            if folder {
-                path.starts_with(target)
-                    || std::fs::canonicalize(path).is_ok_and(|path| path.starts_with(target))
-            } else {
-                path == target
-            }
-        });
-
-        let result = if folder {
-            self.notebook.trash_folder(target)
-        } else if close_note {
-            self.notebook.trash_note(target)
-        } else {
-            Err(std::io::Error::other("The open note has changed"))
-        };
-
-        match result {
+        match self.notebook.trash_entry(entry) {
             Ok(()) => {
                 if close_note {
                     self.new_note();
@@ -1150,38 +1210,6 @@ fn build_ui(app: &gtk::Application) {
     {
         let editor = Rc::clone(&editor);
 
-        add_action(&window, "trash-note", move || {
-            editor.request_trash(false);
-        });
-    }
-
-    {
-        let editor = Rc::clone(&editor);
-
-        add_action(&window, "trash-folder", move || {
-            editor.request_trash(true);
-        });
-    }
-
-    {
-        let editor = Rc::clone(&editor);
-
-        add_action(&window, "rename-note", move || {
-            editor.rename(false);
-        });
-    }
-
-    {
-        let editor = Rc::clone(&editor);
-
-        add_action(&window, "rename-folder", move || {
-            editor.rename(true);
-        });
-    }
-
-    {
-        let editor = Rc::clone(&editor);
-
         add_action(&window, "new-folder", move || {
             if let Err(error) = editor.notebook.create_folder() {
                 editor.show_error("Cannot create folder", &error.to_string());
@@ -1208,6 +1236,23 @@ fn build_ui(app: &gtk::Application) {
             move || {
                 if let Some(editor) = weak.upgrade() {
                     editor.notebook.update_search();
+                }
+            }
+        });
+
+        editor.notebook.connect_context({
+            let weak = weak.clone();
+
+            move |entry, action| {
+                if let Some(editor) = weak.upgrade() {
+                    match action {
+                        notebook::ContextAction::Rename => {
+                            editor.request_rename(entry);
+                        }
+                        notebook::ContextAction::Trash => {
+                            editor.request_trash(entry);
+                        }
+                    }
                 }
             }
         });

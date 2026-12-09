@@ -16,14 +16,22 @@ pub(crate) enum Entry {
     Note(PathBuf),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ContextAction {
+    Rename,
+    Trash,
+}
+
+type ContextCallback = Rc<RefCell<Option<Box<dyn Fn(Entry, ContextAction)>>>>;
+
 impl Entry {
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         match self {
             Self::Folder(path) | Self::Note(path) => path,
         }
     }
 
-    fn is_folder(&self) -> bool {
+    pub(crate) fn is_folder(&self) -> bool {
         matches!(self, Self::Folder(_))
     }
 }
@@ -72,6 +80,30 @@ fn checked_folder(root: &Path, folder: &Path) -> io::Result<PathBuf> {
     }
 
     Ok(folder)
+}
+
+fn checked_entry(root: &Path, entry: &Entry) -> io::Result<PathBuf> {
+    let source = entry.path();
+
+    if source == root {
+        return Err(io::Error::other("Cannot modify the notebook root"));
+    }
+
+    let parent = source
+        .parent()
+        .ok_or_else(|| io::Error::other("Invalid entry path"))?;
+
+    if checked_folder(root, parent)? != parent {
+        return Err(io::Error::other("Invalid notebook entry location"));
+    }
+
+    let metadata = fs::symlink_metadata(source)?;
+
+    if (entry.is_folder() && !metadata.is_dir()) || (!entry.is_folder() && !metadata.is_file()) {
+        return Err(io::Error::other("The notebook entry has changed"));
+    }
+
+    Ok(parent.to_path_buf())
 }
 
 fn create_subfolder(root: &Path, parent: &Path, name: &str) -> io::Result<()> {
@@ -129,14 +161,13 @@ pub(crate) struct Notebook {
     up: gtk::Button,
     folder_name: gtk::Entry,
     folder_popup: gtk::Popover,
-    rename_name: gtk::Entry,
-    rename_popup: gtk::Popover,
     search: gtk::SearchEntry,
     search_index: RefCell<Option<search::SearchIndex>>,
     root: RefCell<Option<PathBuf>>,
     active_note: RefCell<Option<PathBuf>>,
     folder: RefCell<Option<PathBuf>>,
     entries: Rc<RefCell<Vec<Entry>>>,
+    context_callback: ContextCallback,
 }
 
 impl Notebook {
@@ -194,43 +225,6 @@ impl Notebook {
         new_folder.set_label("+ New folder");
         new_folder.set_popover(Some(&folder_popup));
 
-        let rename_name = gtk::Entry::new();
-        rename_name.set_placeholder_text(Some("New name"));
-
-        let rename_note = gtk::Button::with_label("Rename open note");
-        rename_note.set_action_name(Some("win.rename-note"));
-
-        let rename_folder = gtk::Button::with_label("Rename current folder");
-        rename_folder.set_action_name(Some("win.rename-folder"));
-
-        let rename_form = gtk::Box::new(gtk::Orientation::Vertical, 8);
-
-        rename_form.set_margin_top(12);
-        rename_form.set_margin_bottom(12);
-        rename_form.set_margin_start(12);
-        rename_form.set_margin_end(12);
-
-        rename_form.append(&rename_name);
-        rename_form.append(&rename_note);
-        rename_form.append(&rename_folder);
-
-        let rename_popup = gtk::Popover::new();
-        rename_popup.set_child(Some(&rename_form));
-
-        let rename_menu = gtk::MenuButton::new();
-        rename_menu.set_label("Rename");
-        rename_menu.set_popover(Some(&rename_popup));
-
-        let trash_menu = gtk::gio::Menu::new();
-
-        trash_menu.append(Some("Trash open note"), Some("win.trash-note"));
-
-        trash_menu.append(Some("Trash current folder"), Some("win.trash-folder"));
-
-        let trash_button = gtk::MenuButton::new();
-        trash_button.set_label("Trash");
-        trash_button.set_menu_model(Some(&trash_menu));
-
         let search = gtk::SearchEntry::new();
         search.set_placeholder_text(Some("Search notes"));
 
@@ -281,11 +275,15 @@ impl Notebook {
 
         more.set_menu_model(Some(&overflow));
         more.set_always_show_arrow(false);
-        more.set_size_request(36, 40);
+        more.set_size_request(44, 44);
+        more.set_valign(gtk::Align::Center);
+        more.add_css_class("ink-entry-menu");
         more.set_tooltip_text(Some("Notebook options"));
         more.add_css_class("ink-sidebar-nav");
 
         let navigation = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+
+        more.set_margin_end(20);
 
         navigation.append(&up);
         navigation.append(&title);
@@ -306,28 +304,12 @@ impl Notebook {
         new_folder.add_css_class("ink-sidebar-action");
         new_folder.set_size_request(42, 48);
 
-        rename_menu.set_child(Some(&action_content("document-edit-symbolic", "Rename")));
-
-        rename_menu.set_always_show_arrow(false);
-        rename_menu.set_tooltip_text(Some("Rename note or folder"));
-        rename_menu.add_css_class("ink-sidebar-action");
-        rename_menu.set_size_request(42, 48);
-
-        trash_button.set_child(Some(&action_content("user-trash-symbolic", "Trash")));
-
-        trash_button.set_always_show_arrow(false);
-        trash_button.set_tooltip_text(Some("Move note or folder to Trash"));
-        trash_button.add_css_class("ink-sidebar-action");
-        trash_button.set_size_request(42, 48);
-
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 2);
 
         actions.set_homogeneous(true);
 
         actions.append(&new_note);
         actions.append(&new_folder);
-        actions.append(&rename_menu);
-        actions.append(&trash_button);
 
         // Give the document list the remaining vertical space.
 
@@ -352,14 +334,13 @@ impl Notebook {
             up,
             folder_name,
             folder_popup,
-            rename_name,
-            rename_popup,
             search,
             search_index: RefCell::new(None),
             root: RefCell::new(None),
             active_note: RefCell::new(None),
             folder: RefCell::new(None),
             entries: Rc::new(RefCell::new(Vec::new())),
+            context_callback: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -498,104 +479,53 @@ impl Notebook {
         Ok(())
     }
 
-    pub(crate) fn rename_note(&self, source: &Path) -> io::Result<PathBuf> {
+    pub(crate) fn rename_entry(&self, entry: &Entry, name: &str) -> io::Result<PathBuf> {
         let root = self
-            .root
-            .borrow()
-            .clone()
+            .root()
             .ok_or_else(|| io::Error::other("Open a notebook first"))?;
 
-        let folder = self
-            .folder()
-            .ok_or_else(|| io::Error::other("No folder selected"))?;
+        let source = entry.path();
+        let parent = checked_entry(&root, entry)?;
 
-        let folder = checked_folder(&root, &folder)?;
+        let target = if entry.is_folder() {
+            rename::folder(source, name)?
+        } else {
+            rename::note(&parent, source, name)?
+        };
 
-        let target = rename::note(&folder, source, self.rename_name.text().as_str())?;
+        if entry.is_folder()
+            && let Some(folder) = self.folder()
+            && let Ok(relative) = folder.strip_prefix(source)
+        {
+            self.show_folder(target.join(relative), Vec::new());
+        }
 
-        self.finish_rename();
         self.refresh();
 
         Ok(target)
     }
 
-    pub(crate) fn rename_folder(&self) -> io::Result<PathBuf> {
+    pub(crate) fn trash_entry(&self, entry: &Entry) -> io::Result<()> {
         let root = self
-            .root
-            .borrow()
-            .clone()
+            .root()
             .ok_or_else(|| io::Error::other("Open a notebook first"))?;
 
-        let source = self
-            .folder()
-            .ok_or_else(|| io::Error::other("No folder selected"))?;
+        let source = entry.path();
+        let parent = checked_entry(&root, entry)?;
 
-        let source = checked_folder(&root, &source)?;
+        if entry.is_folder() {
+            trash::send_to_trash(source)?;
 
-        if source == root {
-            return Err(io::Error::other("The notebook root cannot be renamed here"));
+            if self
+                .folder()
+                .is_some_and(|folder| folder.starts_with(source))
+            {
+                self.show_folder(parent, Vec::new());
+            }
+        } else {
+            trash::note(&parent, source)?;
         }
 
-        let target = rename::folder(&source, self.rename_name.text().as_str())?;
-
-        self.show_folder(target.clone(), Vec::new());
-        self.finish_rename();
-        self.refresh();
-
-        Ok(target)
-    }
-
-    fn finish_rename(&self) {
-        self.rename_name.set_text("");
-        self.rename_popup.popdown();
-    }
-
-    pub(crate) fn trash_note(&self, source: &Path) -> io::Result<()> {
-        let root = self
-            .root
-            .borrow()
-            .clone()
-            .ok_or_else(|| io::Error::other("Open a notebook first"))?;
-
-        let folder = self
-            .folder()
-            .ok_or_else(|| io::Error::other("No folder selected"))?;
-
-        let folder = checked_folder(&root, &folder)?;
-
-        trash::note(&folder, source)?;
-        self.refresh();
-
-        Ok(())
-    }
-
-    pub(crate) fn trash_folder(&self, source: &Path) -> io::Result<()> {
-        let root = self
-            .root
-            .borrow()
-            .clone()
-            .ok_or_else(|| io::Error::other("Open a notebook first"))?;
-
-        let folder = self
-            .folder()
-            .ok_or_else(|| io::Error::other("No folder selected"))?;
-
-        let checked = checked_folder(&root, source)?;
-
-        if folder != checked || checked != source || checked == root {
-            return Err(io::Error::other(
-                "Cannot trash this folder or the notebook root",
-            ));
-        }
-
-        let parent = checked
-            .parent()
-            .ok_or_else(|| io::Error::other("Cannot determine parent folder"))?
-            .to_path_buf();
-
-        trash::send_to_trash(&checked)?;
-
-        self.show_folder(parent, Vec::new());
         self.refresh();
 
         Ok(())
@@ -745,18 +675,111 @@ impl Notebook {
             label.set_hexpand(true);
             label.set_ellipsize(gtk::pango::EllipsizeMode::End);
 
-            content.set_margin_top(8);
-            content.set_margin_bottom(8);
+            content.set_margin_top(2);
+            content.set_margin_bottom(2);
             content.set_margin_start(8);
             content.set_margin_end(8);
 
-            content.append(&icon);
-            content.append(&label);
+            let open_content = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+
+            open_content.append(&icon);
+            open_content.append(&label);
+
+            let open_button = gtk::Button::new();
+            open_button.set_child(Some(&open_content));
+            open_button.set_hexpand(true);
+            open_button.set_size_request(-1, 44);
+            open_button.add_css_class("flat");
+            open_button.add_css_class("ink-entry-open");
+
+            content.append(&open_button);
 
             let row = gtk::ListBoxRow::new();
 
+            row.set_activatable(false);
+            row.set_selectable(false);
+
+            let weak_list = self.list.downgrade();
+            let weak_row = row.downgrade();
+
+            open_button.connect_clicked(move |_| {
+                if let (Some(list), Some(row)) = (weak_list.upgrade(), weak_row.upgrade()) {
+                    list.emit_by_name::<()>("row-activated", &[&row]);
+                }
+            });
+
             row.set_child(Some(&content));
             row.set_tooltip_text(Some(&path.to_string_lossy()));
+
+            let model = gtk::gio::Menu::new();
+            model.append(Some("Rename"), Some("entry.rename"));
+            model.append(Some("Move to Trash"), Some("entry.trash"));
+
+            let menu = gtk::MenuButton::new();
+            menu.set_icon_name("view-more-symbolic");
+            menu.set_always_show_arrow(false);
+            menu.set_menu_model(Some(&model));
+            menu.set_tooltip_text(Some("File options"));
+            menu.set_size_request(44, 44);
+            menu.set_valign(gtk::Align::Center);
+            menu.add_css_class("ink-entry-menu");
+
+            content.append(&menu);
+
+            let group = gtk::gio::SimpleActionGroup::new();
+
+            for (name, operation) in [
+                ("rename", ContextAction::Rename),
+                ("trash", ContextAction::Trash),
+            ] {
+                let action = gtk::gio::SimpleAction::new(name, None);
+                let callback = Rc::clone(&self.context_callback);
+                let entry = entry.clone();
+
+                action.connect_activate(move |_, _| {
+                    if let Some(callback) = callback.borrow().as_ref() {
+                        callback(entry.clone(), operation);
+                    }
+                });
+
+                group.add_action(&action);
+            }
+
+            row.insert_action_group("entry", Some(&group));
+
+            // Desktop right-click.
+            let right = gtk::GestureClick::new();
+            right.set_button(3);
+            right.set_propagation_phase(gtk::PropagationPhase::Capture);
+
+            let weak_menu = menu.downgrade();
+
+            right.connect_pressed(move |gesture, _, _, _| {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+
+                if let Some(menu) = weak_menu.upgrade() {
+                    menu.popup();
+                }
+            });
+
+            row.add_controller(right);
+
+            // Touchscreen long-press.
+            let hold = gtk::GestureLongPress::new();
+            hold.set_touch_only(true);
+            hold.set_propagation_phase(gtk::PropagationPhase::Capture);
+
+            let weak_menu = menu.downgrade();
+
+            hold.connect_pressed(move |gesture, _, _| {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+
+                if let Some(menu) = weak_menu.upgrade() {
+                    menu.popup();
+                }
+            });
+
+            open_button.add_controller(hold);
 
             self.list.append(&row);
         }
@@ -766,6 +789,10 @@ impl Notebook {
 
         self.entries.replace(entries);
         self.update_active_row();
+    }
+
+    pub(crate) fn connect_context(&self, callback: impl Fn(Entry, ContextAction) + 'static) {
+        self.context_callback.replace(Some(Box::new(callback)));
     }
 
     pub(crate) fn connect_open(&self, callback: impl Fn(Entry) + 'static) {
@@ -791,6 +818,33 @@ mod tests {
 
     fn temporary_folder() -> PathBuf {
         gtk::glib::mkdtemp(std::env::temp_dir().join("inknote-XXXXXX")).unwrap()
+    }
+
+    #[test]
+    fn context_actions_validate_entry_location() {
+        let folder = temporary_folder();
+        let root = fs::canonicalize(&folder).unwrap();
+
+        let nested = root.join("Nested");
+        fs::create_dir(&nested).unwrap();
+
+        let note = nested.join("Test.md");
+        fs::write(&note, "test").unwrap();
+
+        assert_eq!(checked_entry(&root, &Entry::Note(note)).unwrap(), nested,);
+
+        assert!(checked_entry(&root, &Entry::Folder(root.clone())).is_err());
+
+        assert!(
+            checked_entry(&root, &Entry::Folder(root.parent().unwrap().to_path_buf())).is_err()
+        );
+
+        let link = root.join("Link");
+        std::os::unix::fs::symlink(&nested, &link).unwrap();
+
+        assert!(checked_entry(&root, &Entry::Folder(link)).is_err());
+
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

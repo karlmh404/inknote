@@ -239,3 +239,42 @@ button.ink-format:active {
 button.ink-format:focus-visible {
     border-color: #619b8d;
 }
+
+
+/* Per-entry notebook context menus */
+
+.ink-sidebar menubutton.ink-entry-menu > button {
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    box-shadow: none;
+    border-radius: 6px;
+    padding: 3px;
+    min-width: 36px;
+    min-height: 36px;
+}
+
+.ink-sidebar menubutton.ink-entry-menu > button:hover {
+    background-color: alpha(currentColor, 0.10);
+}
+
+
+/* Independent notebook entry opening area */
+
+.ink-sidebar button.ink-entry-open {
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    box-shadow: none;
+    border-radius: 6px;
+    padding: 2px 4px;
+    min-height: 38px;
+}
+
+.ink-sidebar button.ink-entry-open:hover {
+    background-color: transparent;
+}
+
+.ink-sidebar button.ink-entry-open:focus-visible {
+    border-color: #619b8d;
+}
