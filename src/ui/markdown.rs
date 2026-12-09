@@ -30,6 +30,7 @@ enum Style {
     TableRow,
     TableBlock,
     CodeBlock,
+    MathBlock,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -39,8 +40,10 @@ struct Span {
 }
 
 fn parse(text: &str) -> Vec<Span> {
-    let options =
-        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES;
+    let options = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_MATH;
 
     let mut spans = Vec::new();
 
@@ -69,6 +72,7 @@ fn parse(text: &str) -> Vec<Span> {
             Event::Start(Tag::Table(_)) => Style::TableBlock,
             Event::Start(Tag::Link { .. }) => Style::Link,
             Event::Start(Tag::CodeBlock(_)) => Style::CodeBlock,
+            Event::DisplayMath(_) => Style::MathBlock,
 
             _ => continue,
         };
@@ -154,7 +158,7 @@ fn task_prefix_start(text: &str, marker_start: usize) -> usize {
     }
 }
 
-fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 17] {
+fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 19] {
     let tags = [
         gtk::TextTag::builder()
             .name("ink-md-h1")
@@ -236,6 +240,17 @@ fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 17] {
             .name("ink-md-table-block")
             .family("monospace")
             .pixels_above_lines(14)
+            .pixels_below_lines(0)
+            .build(),
+        gtk::TextTag::builder()
+            .name("ink-md-code-block")
+            .family("monospace")
+            .pixels_above_lines(2)
+            .pixels_below_lines(0)
+            .build(),
+        gtk::TextTag::builder()
+            .name("ink-md-math-block")
+            .pixels_above_lines(8)
             .pixels_below_lines(0)
             .build(),
     ];
@@ -356,7 +371,8 @@ fn marker_ranges(style: Style, text: &str) -> Vec<Range<usize>> {
         | Style::TableHeader
         | Style::TableRow
         | Style::TableBlock
-        | Style::CodeBlock => return Vec::new(),
+        | Style::CodeBlock
+        | Style::MathBlock => return Vec::new(),
     };
 
     let size = marker.len();
@@ -422,10 +438,282 @@ struct Conceal {
     markers: Vec<Range<i32>>,
 }
 
+fn fenced_code(text: &str) -> Option<(&str, Range<usize>, usize)> {
+    let text = text.trim_end_matches(['\n', '\r']);
+    let first_end = text.find('\n')?;
+    let opening = text[..first_end].trim();
+    let marker = opening.chars().next()?;
+
+    if !matches!(marker, '`' | '~') {
+        return None;
+    }
+
+    let count = opening.chars().take_while(|c| *c == marker).count();
+
+    if count < 3 {
+        return None;
+    }
+
+    let language = opening[count..].trim();
+    let closing_start = text.rfind('\n')? + 1;
+
+    if closing_start <= first_end {
+        return None;
+    }
+
+    let closing = text[closing_start..].trim();
+
+    if closing.len() < count || !closing.chars().all(|c| c == marker) {
+        return None;
+    }
+
+    Some((language, first_end + 1..closing_start, closing_start))
+}
+
+fn highlight_code_blocks(
+    buffer: &gtk::TextBuffer,
+    text: &str,
+    spans: &[Span],
+    dark: bool,
+) -> Vec<gtk::TextTag> {
+    use std::collections::HashMap;
+    use syntect::easy::HighlightLines;
+    use syntect::highlighting::ThemeSet;
+    use syntect::parsing::SyntaxSet;
+
+    thread_local! {
+        static SYNTAXES: SyntaxSet =
+            SyntaxSet::load_defaults_newlines();
+
+        static THEMES: ThemeSet =
+            ThemeSet::load_defaults();
+    }
+
+    let mut colors = HashMap::new();
+    let mut budget = 32_768usize;
+    let mut runs = 0usize;
+
+    let offsets = byte_offsets(text);
+
+    for span in spans {
+        if span.style != Style::CodeBlock {
+            continue;
+        }
+
+        let Some(raw) = text.get(span.range.clone()) else {
+            continue;
+        };
+
+        let Some((language, body, _)) = fenced_code(raw) else {
+            continue;
+        };
+
+        if language.is_empty() || body.len() > budget {
+            continue;
+        }
+
+        let language = language.split_whitespace().next().unwrap_or("");
+
+        budget -= body.len();
+
+        SYNTAXES.with(|syntaxes| {
+            THEMES.with(|themes| {
+                let Some(syntax) = syntaxes.find_syntax_by_token(language) else {
+                    return;
+                };
+
+                let theme_name = if dark {
+                    "base16-ocean.dark"
+                } else {
+                    "InspiredGitHub"
+                };
+
+                let Some(theme) = themes.themes.get(theme_name) else {
+                    return;
+                };
+
+                let mut highlighter = HighlightLines::new(syntax, theme);
+
+                let mut position = span.range.start + body.start;
+
+                for line in raw[body.clone()].split_inclusive('\n') {
+                    if runs >= 4096 {
+                        break;
+                    }
+
+                    let Ok(parts) = highlighter.highlight_line(line, syntaxes) else {
+                        break;
+                    };
+
+                    for (style, part) in parts {
+                        let start = position;
+                        position += part.len();
+
+                        if runs >= 4096 {
+                            break;
+                        }
+
+                        let Some(range) = character_range(&offsets, &(start..position)) else {
+                            continue;
+                        };
+
+                        let fg = style.foreground;
+                        let key = (fg.r, fg.g, fg.b);
+
+                        let tag = colors.entry(key).or_insert_with(|| {
+                            let color = gtk::gdk::RGBA::new(
+                                f32::from(fg.r) / 255.0,
+                                f32::from(fg.g) / 255.0,
+                                f32::from(fg.b) / 255.0,
+                                1.0,
+                            );
+
+                            let tag = gtk::TextTag::builder().foreground_rgba(&color).build();
+
+                            buffer.tag_table().add(&tag);
+                            tag
+                        });
+
+                        buffer.apply_tag(
+                            tag,
+                            &buffer.iter_at_offset(range.start),
+                            &buffer.iter_at_offset(range.end),
+                        );
+
+                        runs += 1;
+                    }
+                }
+            });
+        });
+    }
+
+    colors.into_values().collect()
+}
+
+fn display_math_formula(raw: &str) -> Option<&str> {
+    let raw = raw.trim_end_matches(['\n', '\r']);
+
+    let body = raw.strip_prefix("$$")?.strip_suffix("$$")?;
+
+    // Only standalone multiline display equations.
+    if !body.starts_with('\n') || !body.ends_with('\n') {
+        return None;
+    }
+
+    let formula = body.trim();
+
+    if formula.is_empty() || formula.len() > 1024 || formula.lines().count() > 20 {
+        return None;
+    }
+
+    Some(formula)
+}
+
+type MathImage = gtk::gdk_pixbuf::Pixbuf;
+
+type MathCache = std::collections::VecDeque<(String, Option<MathImage>)>;
+
+thread_local! {
+    static MATH_CACHE: RefCell<MathCache> =
+        const {
+            RefCell::new(std::collections::VecDeque::new())
+        };
+}
+
+fn math_image(formula: &str) -> Option<MathImage> {
+    MATH_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+
+        if let Some(index) = cache.iter().position(|(source, _)| source == formula) {
+            let item = cache.remove(index)?;
+            let image = item.1.clone();
+
+            cache.push_back(item);
+
+            return image;
+        }
+
+        let image = (|| {
+            let font = latex_rust::MathFont::stix_two_math().ok()?;
+
+            let svg =
+                latex_rust::latex_to_svg(formula, &font, &latex_rust::SvgOptions::new()).ok()?;
+
+            super::formatting::load_math_svg(&svg).ok()
+        })();
+
+        if cache.len() >= 12 {
+            cache.pop_front();
+        }
+
+        cache.push_back((formula.to_owned(), image.clone()));
+
+        image
+    })
+}
+
 fn conceal_ranges(text: &str, spans: &[Span], offsets: &[usize]) -> Vec<Conceal> {
     spans
         .iter()
         .filter_map(|span| {
+            if span.style == Style::MathBlock {
+                let raw = text.get(span.range.clone())?;
+
+                // Do not conceal display math embedded
+                // inside an ordinary text line.
+                if span.range.start > 0 && text.as_bytes()[span.range.start - 1] != b'\n' {
+                    return None;
+                }
+
+                let formula = display_math_formula(raw)?;
+
+                // Invalid equations remain editable source.
+                math_image(formula)?;
+
+                let mut markers = Vec::new();
+                let mut position = span.range.start;
+
+                for line in raw.split_inclusive('\n') {
+                    let body = line.trim_end_matches(['\n', '\r']);
+
+                    if !body.is_empty() {
+                        markers.push(character_range(
+                            offsets,
+                            &(position..position + body.len()),
+                        )?);
+                    }
+
+                    position += line.len();
+                }
+
+                return Some(Conceal {
+                    owner: character_range(offsets, &span.range)?,
+                    markers,
+                });
+            }
+
+            if span.style == Style::CodeBlock {
+                let content = text.get(span.range.clone())?;
+                let (_, body, closing) = fenced_code(content)?;
+
+                let content_end = content.trim_end_matches(['\n', '\r']).len();
+
+                let first = character_range(
+                    offsets,
+                    &(span.range.start..span.range.start + body.start - 1),
+                )?;
+
+                let last = character_range(
+                    offsets,
+                    &(span.range.start + closing..span.range.start + content_end),
+                )?;
+
+                return Some(Conceal {
+                    owner: character_range(offsets, &span.range)?,
+                    markers: vec![first, last],
+                });
+            }
+
             if span.style == Style::TableBlock {
                 let content = text.get(span.range.clone())?;
 
@@ -1735,12 +2023,584 @@ fn install_table_interaction(view: &gtk::TextView) {
     view.add_controller(click);
 }
 
+thread_local! {
+    static COPY_FEEDBACK:
+        RefCell<Option<(String, std::time::Instant)>> =
+        const { RefCell::new(None) };
+
+    static COPY_CANVAS:
+        RefCell<Option<gtk::glib::WeakRef<gtk::DrawingArea>>> =
+        const { RefCell::new(None) };
+}
+
+fn redraw_copy_feedback() {
+    COPY_CANVAS.with(|canvas| {
+        if let Some(canvas) = canvas.borrow().as_ref().and_then(|weak| weak.upgrade()) {
+            canvas.queue_draw();
+        }
+    });
+}
+
+fn show_copy_feedback(code: &str) {
+    let now = std::time::Instant::now();
+
+    COPY_FEEDBACK.with(|feedback| {
+        feedback.replace(Some((code.to_owned(), now)));
+    });
+
+    redraw_copy_feedback();
+
+    gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(1500), move || {
+        COPY_FEEDBACK.with(|feedback| {
+            let expired = feedback
+                .borrow()
+                .as_ref()
+                .is_some_and(|(_, started)| *started == now);
+
+            if expired {
+                feedback.replace(None);
+            }
+        });
+
+        redraw_copy_feedback();
+    });
+}
+
+fn code_was_copied(code: &str) -> bool {
+    COPY_FEEDBACK.with(|feedback| {
+        feedback
+            .borrow()
+            .as_ref()
+            .is_some_and(|(previous, started)| {
+                previous == code && started.elapsed() < std::time::Duration::from_millis(1500)
+            })
+    })
+}
+
+fn code_copy_bounds(view: &gtk::TextView, first: &gtk::TextIter) -> (f64, f64, f64, f64) {
+    let visible = view.visible_rect();
+    let (line_y, height) = view.line_yrange(first);
+
+    let (right, top) = view.buffer_to_window_coords(
+        gtk::TextWindowType::Widget,
+        visible.x() + visible.width() - view.right_margin(),
+        line_y,
+    );
+
+    (
+        f64::from(right) - 72.0,
+        f64::from(top),
+        72.0,
+        f64::from(height),
+    )
+}
+
+fn code_copy_hit(view: &gtk::TextView, x: f64, y: f64) -> Option<String> {
+    if !view.is_editable() {
+        return None;
+    }
+
+    let buffer = view.buffer();
+
+    let tag = buffer.tag_table().lookup("ink-md-code-block")?;
+
+    let hidden = buffer.tag_table().lookup("ink-md-hidden")?;
+
+    for range in current_hidden_ranges(&buffer, &tag) {
+        let first = buffer.iter_at_offset(range.start);
+
+        if !first.has_tag(&hidden) {
+            continue;
+        }
+
+        let (left, top, width, height) = code_copy_bounds(view, &first);
+
+        if x < left || x > left + width || y < top || y > top + height {
+            continue;
+        }
+
+        let raw = buffer.text(&first, &buffer.iter_at_offset(range.end), true);
+
+        if let Some((_, body, _)) = fenced_code(raw.as_str()) {
+            return Some(raw[body].to_owned());
+        }
+    }
+
+    None
+}
+
+fn install_code_copy(view: &gtk::TextView) {
+    let click = gtk::GestureClick::new();
+
+    click.set_button(1);
+    click.set_propagation_phase(gtk::PropagationPhase::Capture);
+
+    let pressed = Rc::new(RefCell::new(None));
+
+    {
+        let weak = view.downgrade();
+        let pressed = Rc::clone(&pressed);
+
+        click.connect_pressed(move |gesture, _, x, y| {
+            pressed.replace(None);
+
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+
+            if let Some(code) = code_copy_hit(&view, x, y) {
+                pressed.replace(Some((code, x, y)));
+
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+            }
+        });
+    }
+
+    {
+        let pressed = Rc::clone(&pressed);
+
+        click.connect_stopped(move |_| {
+            pressed.replace(None);
+        });
+    }
+
+    {
+        let weak = view.downgrade();
+
+        click.connect_released(move |_, _, x, y| {
+            let Some((code, start_x, start_y)) = pressed.borrow_mut().take() else {
+                return;
+            };
+
+            if (x - start_x).hypot(y - start_y) > 12.0 {
+                return;
+            }
+
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+
+            if code_copy_hit(&view, x, y).as_deref() == Some(code.as_str()) {
+                view.clipboard().set_text(&code);
+                show_copy_feedback(&code);
+            }
+        });
+    }
+
+    view.add_controller(click);
+}
+
+fn draw_advanced_blocks(view: &gtk::TextView, canvas: &gtk::DrawingArea, cr: &gtk::cairo::Context) {
+    COPY_CANVAS.with(|current| {
+        current.replace(Some(canvas.downgrade()));
+    });
+
+    let buffer = view.buffer();
+
+    let Some(hidden) = buffer.tag_table().lookup("ink-md-hidden") else {
+        return;
+    };
+
+    let Some(origin) = view.compute_point(canvas, &gtk::graphene::Point::new(0.0, 0.0)) else {
+        return;
+    };
+
+    if cr.save().is_err() {
+        return;
+    }
+
+    cr.translate(f64::from(origin.x()), f64::from(origin.y()));
+
+    let visible = view.visible_rect();
+
+    let (left, top) =
+        view.buffer_to_window_coords(gtk::TextWindowType::Widget, visible.x(), visible.y());
+
+    cr.rectangle(
+        f64::from(left),
+        f64::from(top),
+        f64::from(visible.width()),
+        f64::from(visible.height()),
+    );
+
+    cr.clip();
+
+    let color = view.color();
+
+    for name in ["ink-md-quote", "ink-md-code-block"] {
+        let Some(tag) = buffer.tag_table().lookup(name) else {
+            continue;
+        };
+
+        for range in current_hidden_ranges(&buffer, &tag) {
+            let first = buffer.iter_at_offset(range.start);
+
+            let last = buffer.iter_at_offset(range.end.saturating_sub(1));
+
+            let (start_y, _) = view.line_yrange(&first);
+
+            let (end_y, end_height) = view.line_yrange(&last);
+
+            if end_y + end_height < visible.y() || start_y > visible.y() + visible.height() {
+                continue;
+            }
+
+            let (x, y) = view.buffer_to_window_coords(
+                gtk::TextWindowType::Widget,
+                view.left_margin(),
+                start_y,
+            );
+
+            let x = f64::from(x);
+            let y = f64::from(y);
+
+            let height = f64::from(end_y + end_height - start_y);
+
+            if height <= 0.0 {
+                continue;
+            }
+
+            if name == "ink-md-quote" {
+                cr.set_source_rgba(0.22, 0.50, 0.45, 0.85);
+
+                cr.rectangle(x + 3.0, y + 2.0, 3.0, (height - 4.0).max(0.0));
+
+                let _ = cr.fill();
+                continue;
+            }
+
+            // Continuous, theme-compatible block background.
+            let block_width =
+                f64::from((visible.width() - view.left_margin() - view.right_margin()).max(1));
+
+            cr.set_source_rgba(0.40, 0.45, 0.45, 0.065);
+
+            cr.rectangle(x, y, block_width, height);
+            let _ = cr.fill();
+
+            if !first.has_tag(&hidden) {
+                continue;
+            }
+
+            let raw = buffer.text(&first, &buffer.iter_at_offset(range.end), true);
+
+            let Some((language, body, _)) = fenced_code(raw.as_str()) else {
+                continue;
+            };
+
+            let label = if language.is_empty() {
+                "Code"
+            } else {
+                language
+            };
+
+            let layout = view.create_pango_layout(None);
+
+            let font = gtk::pango::FontDescription::from_string("Sans 10");
+
+            layout.set_font_description(Some(&font));
+            layout.set_text(label);
+            layout.set_single_paragraph_mode(true);
+            layout.set_ellipsize(gtk::pango::EllipsizeMode::End);
+
+            let width = (visible.width() - view.left_margin() - view.right_margin() - 100).max(1);
+
+            layout.set_width(width * gtk::pango::SCALE);
+
+            let (_, text_height) = layout.pixel_size();
+
+            let (_, first_height) = view.line_yrange(&first);
+
+            cr.set_source_rgba(
+                f64::from(color.red()),
+                f64::from(color.green()),
+                f64::from(color.blue()),
+                0.65,
+            );
+
+            cr.move_to(
+                x + 5.0,
+                y + (f64::from(first_height) - f64::from(text_height)) / 2.0,
+            );
+
+            pangocairo::functions::show_layout(cr, &layout);
+
+            if view.is_editable() {
+                let (left, top, width, height) = code_copy_bounds(view, &first);
+
+                let copied = code_was_copied(&raw[body]);
+
+                if copied {
+                    cr.set_source_rgb(0.23, 0.60, 0.44);
+                }
+
+                layout.set_text(if copied { "✓ Copied" } else { "Copy" });
+                layout.set_width(-1);
+
+                let (tw, th) = layout.pixel_size();
+
+                cr.move_to(
+                    left + (width - f64::from(tw)) / 2.0,
+                    top + (height - f64::from(th)) / 2.0,
+                );
+
+                pangocairo::functions::show_layout(cr, &layout);
+            }
+        }
+    }
+
+    let _ = cr.restore();
+}
+
+struct MathTarget {
+    offset: i32,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    image: MathImage,
+}
+
+fn visible_math_targets(view: &gtk::TextView) -> Vec<MathTarget> {
+    let buffer = view.buffer();
+
+    let Some(tag) = buffer.tag_table().lookup("ink-md-math-block") else {
+        return Vec::new();
+    };
+
+    let Some(hidden) = buffer.tag_table().lookup("ink-md-hidden") else {
+        return Vec::new();
+    };
+
+    let visible = view.visible_rect();
+
+    let width = f64::from((visible.width() - view.left_margin() - view.right_margin()).max(1));
+
+    let mut targets = Vec::new();
+
+    for range in current_hidden_ranges(&buffer, &tag) {
+        let first = buffer.iter_at_offset(range.start);
+
+        if !first.has_tag(&hidden) {
+            continue;
+        }
+
+        let last = buffer.iter_at_offset(range.end.saturating_sub(1));
+
+        let (top, _) = view.line_yrange(&first);
+
+        let (bottom, last_height) = view.line_yrange(&last);
+
+        if bottom + last_height < visible.y() || top > visible.y() + visible.height() {
+            continue;
+        }
+
+        let raw = buffer.text(&first, &buffer.iter_at_offset(range.end), true);
+
+        let Some(formula) = display_math_formula(raw.as_str()) else {
+            continue;
+        };
+
+        let Some(image) = math_image(formula) else {
+            continue;
+        };
+
+        let height = f64::from(bottom + last_height - top);
+
+        if height <= 0.0 {
+            continue;
+        }
+
+        let (x, y) =
+            view.buffer_to_window_coords(gtk::TextWindowType::Widget, view.left_margin(), top);
+
+        targets.push(MathTarget {
+            offset: range.start,
+            x: f64::from(x),
+            y: f64::from(y),
+            width,
+            height,
+            image,
+        });
+    }
+
+    targets
+}
+
+fn draw_math_blocks(view: &gtk::TextView, canvas: &gtk::DrawingArea, cr: &gtk::cairo::Context) {
+    let targets = visible_math_targets(view);
+
+    if targets.is_empty() {
+        return;
+    }
+
+    let Some(origin) = view.compute_point(canvas, &gtk::graphene::Point::new(0.0, 0.0)) else {
+        return;
+    };
+
+    if cr.save().is_err() {
+        return;
+    }
+
+    cr.translate(f64::from(origin.x()), f64::from(origin.y()));
+
+    let visible = view.visible_rect();
+
+    let (left, top) =
+        view.buffer_to_window_coords(gtk::TextWindowType::Widget, visible.x(), visible.y());
+
+    cr.rectangle(
+        f64::from(left),
+        f64::from(top),
+        f64::from(visible.width()),
+        f64::from(visible.height()),
+    );
+
+    cr.clip();
+
+    let color = view.color();
+
+    for item in targets {
+        let w = f64::from(item.image.width());
+        let h = f64::from(item.image.height());
+
+        if w <= 0.0 || h <= 0.0 {
+            continue;
+        }
+
+        let available_width = (item.width - 24.0).max(1.0);
+
+        let available_height = (item.height - 16.0).clamp(1.0, 96.0);
+
+        let scale = (available_width / w).min(available_height / h).min(0.55);
+
+        let x = item.x + (item.width - w * scale) / 2.0;
+
+        let y = item.y + (item.height - h * scale) / 2.0;
+
+        if cr.save().is_err() {
+            continue;
+        }
+
+        cr.translate(x, y);
+        cr.scale(scale, scale);
+
+        // Use the rendered glyphs as an alpha mask.
+        // This follows the current light/dark theme.
+
+        cr.push_group();
+
+        gtk::gdk::prelude::GdkCairoContextExt::set_source_pixbuf(cr, &item.image, 0.0, 0.0);
+
+        let _ = cr.paint();
+
+        if let Ok(mask) = cr.pop_group() {
+            cr.set_source_rgba(
+                f64::from(color.red()),
+                f64::from(color.green()),
+                f64::from(color.blue()),
+                f64::from(color.alpha()),
+            );
+
+            let _ = cr.mask(&mask);
+        }
+
+        let _ = cr.restore();
+    }
+
+    let _ = cr.restore();
+}
+
+fn math_hit(view: &gtk::TextView, x: f64, y: f64) -> Option<i32> {
+    if !view.is_editable() {
+        return None;
+    }
+
+    visible_math_targets(view)
+        .into_iter()
+        .find(|item| {
+            x >= item.x && x <= item.x + item.width && y >= item.y && y <= item.y + item.height
+        })
+        .map(|item| item.offset)
+}
+
+fn install_math_interaction(view: &gtk::TextView) {
+    let click = gtk::GestureClick::new();
+
+    click.set_button(1);
+
+    click.set_propagation_phase(gtk::PropagationPhase::Capture);
+
+    let pressed = Rc::new(Cell::new(None));
+
+    {
+        let weak = view.downgrade();
+        let pressed = Rc::clone(&pressed);
+
+        click.connect_pressed(move |gesture, _, x, y| {
+            pressed.set(None);
+
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+
+            if let Some(offset) = math_hit(&view, x, y) {
+                pressed.set(Some((offset, x, y)));
+
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+            }
+        });
+    }
+
+    {
+        let pressed = Rc::clone(&pressed);
+
+        click.connect_stopped(move |_| {
+            pressed.set(None);
+        });
+    }
+
+    {
+        let weak = view.downgrade();
+
+        click.connect_released(move |_, _, x, y| {
+            let Some((offset, start_x, start_y)) = pressed.take() else {
+                return;
+            };
+
+            if (x - start_x).hypot(y - start_y) > 12.0 {
+                return;
+            }
+
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+
+            if math_hit(&view, x, y) != Some(offset) {
+                return;
+            }
+
+            let buffer = view.buffer();
+
+            if offset < buffer.char_count() {
+                buffer.place_cursor(&buffer.iter_at_offset(offset));
+
+                view.grab_focus();
+            }
+        });
+    }
+
+    view.add_controller(click);
+}
+
 pub(crate) fn draw_task_checkboxes(
     view: &gtk::TextView,
     canvas: &gtk::DrawingArea,
     cr: &gtk::cairo::Context,
 ) {
     draw_horizontal_rules(view, canvas, cr);
+    draw_advanced_blocks(view, canvas, cr);
+    draw_math_blocks(view, canvas, cr);
     draw_graphical_tables(view, canvas, cr);
     draw_link_pencils(view, canvas, cr);
 
@@ -1928,6 +2788,8 @@ pub(crate) fn install(
 
     let tags = create_tags(&buffer);
 
+    tags[Style::Quote as usize].set_left_margin(view.left_margin() + 16);
+
     let task_layout: Vec<_> = (0..=MAX_TASK_DEPTH)
         .map(|depth| {
             gtk::TextTag::builder()
@@ -1946,6 +2808,8 @@ pub(crate) fn install(
     install_task_interaction(view, &tags[Style::Task as usize]);
     install_link_interaction(view);
     install_table_interaction(view);
+    install_code_copy(view);
+    install_math_interaction(view);
 
     let hidden = gtk::TextTag::builder()
         .name("ink-md-hidden")
@@ -1980,7 +2844,14 @@ pub(crate) fn install(
         let notify = Rc::clone(&layout_changed);
         let previous = RefCell::new(Vec::<Span>::new());
 
+        let syntax_tags = RefCell::new(Vec::<gtk::TextTag>::new());
+
+        let weak_editor = view.downgrade();
+
         let refresh = Rc::new(move |buffer: &gtk::TextBuffer| {
+            for tag in syntax_tags.borrow_mut().drain(..) {
+                buffer.tag_table().remove(&tag);
+            }
             let start = buffer.start_iter();
             let end = buffer.end_iter();
 
@@ -2039,10 +2910,7 @@ pub(crate) fn install(
                         buffer.apply_tag(&task_layout[depth], &first, &last);
                     }
 
-                    let style = match span.style {
-                        Style::CodeBlock => Style::Code,
-                        other => other,
-                    };
+                    let style = span.style;
 
                     buffer.apply_tag(
                         &tags[style as usize],
@@ -2053,6 +2921,16 @@ pub(crate) fn install(
 
                 conceal_ranges(text.as_str(), &spans, &offsets)
             };
+
+            if spans.iter().any(|span| span.style == Style::CodeBlock) {
+                let dark = weak_editor.upgrade().is_some_and(|view| {
+                    let color = view.color();
+
+                    color.red() * 0.2126 + color.green() * 0.7152 + color.blue() * 0.0722 > 0.5
+                });
+
+                syntax_tags.replace(highlight_code_blocks(buffer, text.as_str(), &spans, dark));
+            }
 
             visibility.candidates.replace(candidates);
 
@@ -2649,6 +3527,46 @@ mod tests {
 
         assert_eq!(rows[2][0], "Énergie");
         assert_eq!(rows[3][0], "العربية");
+    }
+
+    #[test]
+    fn recognizes_fenced_code_metadata() {
+        let text = "```python\nprint(42)\n```";
+        let (language, body, _) = fenced_code(text).unwrap();
+
+        assert_eq!(language, "python");
+        assert_eq!(&text[body], "print(42)\n");
+    }
+
+    #[test]
+    fn supports_tilde_code_fences() {
+        assert!(fenced_code("~~~rust\nlet x = 1;\n~~~").is_some());
+    }
+
+    #[test]
+    fn incomplete_code_fences_remain_raw() {
+        assert!(fenced_code("```python\nprint(42)").is_none());
+    }
+
+    #[test]
+    fn recognizes_display_mathematics() {
+        let spans = parse("$$\nF = ma\n$$");
+
+        assert!(spans.iter().any(|span| span.style == Style::MathBlock));
+    }
+
+    #[test]
+    fn extracts_standalone_equations() {
+        assert_eq!(display_math_formula("$$\nF = ma\n$$"), Some("F = ma"),);
+
+        assert!(display_math_formula("$F = ma$").is_none());
+    }
+
+    #[test]
+    fn mathematics_inside_code_stays_code() {
+        let spans = parse("```\n$$\nF=ma\n$$\n```");
+
+        assert!(spans.iter().all(|span| span.style != Style::MathBlock));
     }
 
     #[test]
