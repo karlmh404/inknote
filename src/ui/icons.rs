@@ -20,6 +20,7 @@ pub(crate) enum ToolIcon {
     Open,
     Save,
     Autosave,
+    Focus,
 }
 
 pub(crate) fn widget(icon: ToolIcon) -> gtk::DrawingArea {
@@ -163,6 +164,16 @@ pub(crate) fn widget(icon: ToolIcon) -> gtk::DrawingArea {
                 cr.arc(12., 12., 9., 0., std::f64::consts::TAU);
 
                 line(cr, &[(12., 6.), (12., 12.), (16., 14.)]);
+            }
+
+            ToolIcon::Focus => {
+                line(cr, &[(3., 9.), (3., 3.), (9., 3.)]);
+
+                line(cr, &[(15., 3.), (21., 3.), (21., 9.)]);
+
+                line(cr, &[(21., 15.), (21., 21.), (15., 21.)]);
+
+                line(cr, &[(9., 21.), (3., 21.), (3., 15.)]);
             }
 
             ToolIcon::Type => {

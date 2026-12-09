@@ -868,7 +868,7 @@ fn build_ui(app: &gtk::Application) {
     save_button.add_css_class("ink-header-action");
     autosave_button.add_css_class("ink-header-action");
 
-    let workspace = ui::workspace(
+    let (workspace, toolbars) = ui::workspace(
         &layout,
         &[
             type_button.upcast_ref(),
@@ -882,7 +882,11 @@ fn build_ui(app: &gtk::Application) {
         ],
     );
 
-    ui::install_formatting(&workspace, &view, &type_button);
+    ui::install_formatting(&toolbars, &view, &type_button);
+
+    let focus_button = ui::focus_toggle(&toolbars, &sidebar_button);
+
+    header.pack_start(&focus_button);
 
     let window = gtk::ApplicationWindow::builder()
         .application(app)
@@ -1225,13 +1229,27 @@ fn build_ui(app: &gtk::Application) {
         let sidebar = sidebar_button.downgrade();
 
         add_action(&window, "toggle-sidebar", move || {
-            if let Some(sidebar) = sidebar.upgrade() {
+            if let Some(sidebar) = sidebar.upgrade()
+                && sidebar.is_sensitive()
+            {
                 sidebar.set_active(!sidebar.is_active());
             }
         });
     }
 
     app.set_accels_for_action("win.toggle-sidebar", &["F9"]);
+
+    {
+        let focus = focus_button.downgrade();
+
+        add_action(&window, "toggle-focus", move || {
+            if let Some(focus) = focus.upgrade() {
+                focus.set_active(!focus.is_active());
+            }
+        });
+    }
+
+    app.set_accels_for_action("win.toggle-focus", &["F8"]);
 
     app.set_accels_for_action("win.open", &["<Control>o"]);
     app.set_accels_for_action("win.save", &["<Control>s"]);
@@ -1275,6 +1293,16 @@ fn build_ui(app: &gtk::Application) {
         let weak = Rc::downgrade(&editor);
 
         ui::install_live_markdown(&view, &type_button, move || {
+            if let Some(editor) = weak.upgrade() {
+                editor.ink.refresh_after_layout();
+            }
+        });
+    }
+
+    {
+        let weak = Rc::downgrade(&editor);
+
+        focus_button.connect_toggled(move |_| {
             if let Some(editor) = weak.upgrade() {
                 editor.ink.refresh_after_layout();
             }

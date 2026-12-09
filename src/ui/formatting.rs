@@ -106,9 +106,7 @@ pub(crate) fn install(
         }
     });
 
-    let previous = workspace.first_child();
-
-    workspace.insert_child_after(&toolbar, previous.as_ref());
+    workspace.append(&toolbar);
 }
 
 fn wrap_selection(buffer: &gtk::TextBuffer, marker: &str) {

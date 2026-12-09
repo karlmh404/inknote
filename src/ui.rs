@@ -90,7 +90,42 @@ pub(crate) fn tool_button(
     button
 }
 
-pub(crate) fn workspace(layout: &gtk::Paned, controls: &[&gtk::Widget]) -> gtk::Box {
+pub(crate) fn focus_toggle(toolbars: &gtk::Box, sidebar: &gtk::ToggleButton) -> gtk::ToggleButton {
+    let button = gtk::ToggleButton::new();
+
+    decorate_header(&button, "Focus mode (F8)", ToolIcon::Focus, false);
+
+    button.add_css_class("ink-header-action");
+
+    let toolbars = toolbars.downgrade();
+    let sidebar = sidebar.downgrade();
+
+    let previous_sidebar = Cell::new(false);
+
+    button.connect_toggled(move |button| {
+        let (Some(toolbars), Some(sidebar)) = (toolbars.upgrade(), sidebar.upgrade()) else {
+            return;
+        };
+
+        if button.is_active() {
+            previous_sidebar.set(sidebar.is_active());
+
+            sidebar.set_active(false);
+            sidebar.set_sensitive(false);
+            toolbars.set_visible(false);
+        } else {
+            sidebar.set_sensitive(true);
+
+            sidebar.set_active(previous_sidebar.get());
+
+            toolbars.set_visible(true);
+        }
+    });
+
+    button
+}
+
+pub(crate) fn workspace(layout: &gtk::Paned, controls: &[&gtk::Widget]) -> (gtk::Box, gtk::Box) {
     let toolbar = gtk::FlowBox::new();
 
     toolbar.set_selection_mode(gtk::SelectionMode::None);
@@ -133,13 +168,16 @@ pub(crate) fn workspace(layout: &gtk::Paned, controls: &[&gtk::Widget]) -> gtk::
 
     let workspace = gtk::Box::new(gtk::Orientation::Vertical, 0);
 
-    workspace.append(&toolbar);
+    let toolbars = gtk::Box::new(gtk::Orientation::Vertical, 0);
+
+    toolbars.append(&toolbar);
+    workspace.append(&toolbars);
 
     workspace.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
 
     workspace.append(layout);
 
-    workspace
+    (workspace, toolbars)
 }
 
 pub(crate) fn sidebar_toggle(
