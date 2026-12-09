@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=InkNote
+GenericName=Markdown Notebook
+Comment=Write, draw and organize your notes
+Exec=inknote
+Icon=io.inknote.desktop
+Terminal=false
+Type=Application
+Categories=Office;Utility;TextEditor;
+Keywords=Notes;Markdown;Handwriting;Notebook;
+StartupNotify=true
+StartupWMClass=io.inknote.desktop
