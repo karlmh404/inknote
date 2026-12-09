@@ -1120,6 +1120,12 @@ fn dialog_cancelled(error: &glib::Error) -> bool {
 }
 
 fn main() -> glib::ExitCode {
+    // Select the lightweight renderer before GTK starts.
+    // SAFETY: No application threads have been started yet.
+    unsafe {
+        std::env::set_var("GSK_RENDERER", "cairo");
+    }
+
     let app = gtk::Application::builder().application_id(APP_ID).build();
 
     app.connect_activate(build_ui);
