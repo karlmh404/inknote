@@ -24,7 +24,11 @@ url='https://github.com/karlmh404/inknote'
 depends=('gtk4' 'gtksourceview5' 'cairo' 'pango' 'glib2' 'hicolor-icon-theme')
 options=('!strip' '!debug')
 
+license=('MIT')
+
 package() {
+    install -Dm644 '$PROJECT/LICENSE' "\$pkgdir/usr/share/licenses/inknote/LICENSE"
+
     install -Dm755 '$PROJECT/target/release/inknote' "\$pkgdir/usr/bin/inknote"
 
     install -Dm644 '$PROJECT/packaging/$APP_ID.desktop' \

@@ -54,7 +54,7 @@ impl Editor {
         };
 
         let dialog = gtk::FileDialog::builder()
-            .title("Open notebook folder")
+            .title("Choose your notebook folder")
             .modal(true)
             .build();
 
@@ -2026,7 +2026,19 @@ fn build_ui(app: &gtk::Application) {
 
     window.present();
     editor.restore_workspace(&preferences);
-    editor.offer_recovery(false);
+
+    if editor.notebook.root().is_none() {
+        let weak = Rc::downgrade(&editor);
+
+        glib::idle_add_local_once(move || {
+            if let Some(editor) = weak.upgrade() {
+                editor.choose_notebook();
+            }
+        });
+    } else {
+        editor.offer_recovery(false);
+    }
+
     view.grab_focus();
 }
 
