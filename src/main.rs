@@ -24,13 +24,15 @@ struct Editor {
     ink: InkLayer,
     notebook: notebook::Notebook,
     recovery: recovery::Recovery,
-    autosave_button: gtk::ToggleButton,
+    save_status: gtk::Label,
+    save_failed: std::cell::Cell<bool>,
     autosave_baseline: RefCell<Option<(PathBuf, autosave::DiskState)>>,
     recovered_from: RefCell<Option<(PathBuf, String)>>,
 }
 
 impl Editor {
     fn new_note(&self) {
+        self.save_failed.set(false);
         self.ink.clear();
 
         self.ink.replace_text(self.buffer.upcast_ref(), "");
@@ -505,17 +507,32 @@ impl Editor {
 
         let preview: String = draft.markdown.chars().take(180).collect();
 
+        let restore_original = draft.safe_original().is_some();
+
+        let action = if restore_original {
+            "Recover original"
+        } else {
+            "Recover copy"
+        };
+
+        let explanation = if restore_original {
+            "Recover unsaved changes to the original note. Review before saving."
+        } else {
+            "Recover a separate copy to protect the original."
+        };
+
         let detail = format!(
             "Draft {} of {}\n\
              Original: {}\n\
              Handwritten strokes: {}\n\n\
              {}\n\n\
-             Recover as a new note without overwriting the original?",
+             {}",
             index + 1,
             drafts.len(),
             source,
             draft.strokes.len(),
             preview,
+            explanation,
         );
 
         let dialog = gtk::AlertDialog::builder()
@@ -524,10 +541,12 @@ impl Editor {
             .modal(true)
             .build();
 
-        if index + 1 < drafts.len() {
-            dialog.set_buttons(&["Later", "Recover copy", "Next older"]);
+        let has_next = index + 1 < drafts.len();
+
+        if has_next {
+            dialog.set_buttons(&["Later", action, "Next older", "Discard draft"]);
         } else {
-            dialog.set_buttons(&["Later", "Recover copy"]);
+            dialog.set_buttons(&["Later", action, "Discard draft"]);
         }
 
         dialog.set_cancel_button(0);
@@ -540,13 +559,63 @@ impl Editor {
             gio::Cancellable::NONE,
             move |result| match result {
                 Ok(1) => {
-                    editor.restore_recovery(path, original, draft);
+                    editor.restore_recovery(path, original, draft, restore_original);
                 }
-                Ok(2) => {
+                Ok(2) if has_next => {
                     editor.show_recovery(drafts, index + 1);
+                }
+                Ok(2) | Ok(3) => {
+                    editor.request_discard_recovery(path, original, drafts, index);
                 }
                 Err(error) if !dialog_cancelled(&error) => {
                     editor.show_error("Recovery dialog failed", &error.to_string());
+                }
+                _ => {}
+            },
+        );
+    }
+
+    fn request_discard_recovery(
+        self: &Rc<Self>,
+        path: PathBuf,
+        original: String,
+        drafts: Rc<Vec<PathBuf>>,
+        index: usize,
+    ) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+
+        let dialog = gtk::AlertDialog::builder()
+            .message("Discard recovery draft?")
+            .detail(
+                "Unsaved changes in this draft will be lost.                  Your saved notes and drawings will not be deleted."
+            )
+            .modal(true)
+            .build();
+
+        dialog.set_buttons(&["Cancel", "Discard draft"]);
+        dialog.set_cancel_button(0);
+        dialog.set_default_button(0);
+
+        let editor = Rc::clone(self);
+
+        dialog.choose(
+            Some(&window),
+            gio::Cancellable::NONE,
+            move |result| match result {
+                Ok(1) => match recovery::retire_draft(&path, &original) {
+                    Ok(()) => {
+                        if index + 1 < drafts.len() {
+                            editor.show_recovery(drafts, index + 1);
+                        }
+                    }
+                    Err(error) => {
+                        editor.show_error("Cannot discard draft", &error.to_string());
+                    }
+                },
+                Ok(0) => {
+                    editor.show_recovery(drafts, index);
                 }
                 _ => {}
             },
@@ -558,6 +627,7 @@ impl Editor {
         path: PathBuf,
         original: String,
         draft: ink::storage::RecoveryDraft,
+        restore_original: bool,
     ) {
         if self.buffer.is_modified() || self.ink.is_modified() {
             self.show_error(
@@ -566,6 +636,12 @@ impl Editor {
             );
             return;
         }
+
+        let original_state = if restore_original {
+            draft.safe_original()
+        } else {
+            None
+        };
 
         self.new_note();
 
@@ -577,7 +653,17 @@ impl Editor {
 
         self.recovered_from.replace(Some((path, original)));
 
-        // Recovered documents are deliberately untitled.
+        // Restore the filename only when the saved
+        // revision has been verified.
+        if let Some((source, baseline)) = original_state {
+            self.path.replace(Some(source.clone()));
+            self.autosave_baseline.replace(Some((source, baseline)));
+        } else if restore_original {
+            self.show_error(
+                "Original changed",
+                "Recovered work is preserved as a separate copy.",
+            );
+        }
         self.buffer.set_modified(true);
 
         self.update_title();
@@ -594,52 +680,39 @@ impl Editor {
         }
     }
 
+    fn is_dirty(&self) -> bool {
+        self.buffer.is_modified() || self.ink.is_modified()
+    }
+
+    fn report_save_failure(&self, detail: &str) {
+        let already_reported = self.save_failed.replace(true);
+
+        self.update_title();
+
+        if !already_reported {
+            self.show_error("Cannot save note", detail);
+        }
+    }
+
     fn autosave_if_ready(&self) {
-        if !self.autosave_button.is_active()
-            || self.ink.has_active_stroke()
-            || (!self.buffer.is_modified() && !self.ink.is_modified())
-        {
+        if self.ink.has_active_stroke() || !self.is_dirty() {
             return;
         }
 
-        let Some(path) = self.path.borrow().clone() else {
-            // Untitled and recovered notes require a manual save.
+        let path = self.path.borrow().clone();
+
+        // Recovered notes need explicit review before saving.
+        // Failed saves remain protected by recovery drafts.
+        if self.recovered_from.borrow().is_some() || self.save_failed.get() || path.is_none() {
+            if let Err(error) = self.write_recovery() {
+                self.report_save_failure(&error.to_string());
+            }
+
             return;
-        };
+        }
 
-        let unchanged = match self.autosave_baseline.borrow().as_ref() {
-            Some((original, state)) if original == &path => state.matches(&path),
-            _ => Ok(false),
-        };
-
-        match unchanged {
-            Ok(true) => {
-                self.save_file(&path);
-
-                if self.buffer.is_modified() || self.ink.is_modified() {
-                    self.autosave_button.set_active(false);
-                }
-            }
-
-            Ok(false) => {
-                self.autosave_button.set_active(false);
-
-                self.show_error(
-                    "Autosave stopped",
-                    "The original note or its drawings changed                      outside InkNote. Your recovery draft is                      preserved. Use Save As to save a separate copy.",
-                );
-            }
-
-            Err(error) => {
-                self.autosave_button.set_active(false);
-
-                self.show_error(
-                    "Autosave stopped",
-                    &format!(
-                        "Cannot verify the original note: {error}.                          Your recovery draft is preserved."
-                    ),
-                );
-            }
+        if let Some(path) = path {
+            self.save_file(&path);
         }
     }
 
@@ -653,14 +726,12 @@ impl Editor {
 
             editor.recovery.timer_fired();
 
-            match editor.write_recovery() {
-                Ok(()) => editor.autosave_if_ready(),
-                Err(error) => {
-                    editor.autosave_button.set_active(false);
-
-                    editor.show_error("Cannot save recovery draft", &error.to_string());
-                }
+            if editor.ink.has_active_stroke() {
+                editor.schedule_recovery();
+                return;
             }
+
+            editor.autosave_if_ready();
         });
     }
 
@@ -676,8 +747,20 @@ impl Editor {
         let (strokes, anchors) = self.ink.snapshot();
         let source = self.path.borrow();
 
-        let content =
-            ink::storage::recovery_json(source.as_deref(), text.as_str(), &strokes, &anchors)?;
+        let baseline = self
+            .autosave_baseline
+            .borrow()
+            .as_ref()
+            .filter(|(path, _)| source.as_deref() == Some(path.as_path()))
+            .and_then(|(_, state)| state.fingerprint());
+
+        let content = ink::storage::recovery_json(
+            source.as_deref(),
+            text.as_str(),
+            &strokes,
+            &anchors,
+            baseline.as_deref(),
+        )?;
 
         self.recovery.write(&content)
     }
@@ -689,6 +772,28 @@ impl Editor {
     }
 
     fn update_title(&self) {
+        let status = if self.save_failed.get() {
+            "Save failed"
+        } else if self.recovered_from.borrow().is_some() {
+            "Review draft"
+        } else if self.is_dirty() {
+            if self.path.borrow().is_some() {
+                "Saving…"
+            } else {
+                "Name note"
+            }
+        } else {
+            "Saved"
+        };
+
+        self.save_status.set_label(status);
+
+        if self.save_failed.get() {
+            self.save_status.add_css_class("error");
+        } else {
+            self.save_status.remove_css_class("error");
+        }
+
         self.notebook.set_active_note(self.path.borrow().as_deref());
         let name = self
             .path
@@ -714,6 +819,7 @@ impl Editor {
 
         match ink::storage::load_note(path) {
             Ok(note) => {
+                self.save_failed.set(false);
                 self.recovered_from.borrow_mut().take();
                 let text = note.markdown;
                 self.ink.replace_text(self.buffer.upcast_ref(), &text);
@@ -737,6 +843,43 @@ impl Editor {
     }
 
     fn save_file(&self, path: &Path) {
+        if self.ink.has_active_stroke() {
+            self.show_error(
+                "Drawing in progress",
+                "Finish the current stroke before saving.",
+            );
+            return;
+        }
+
+        let same_path = self.path.borrow().as_deref() == Some(path);
+
+        if same_path && !self.is_dirty() {
+            return;
+        }
+
+        // Preserve the unsaved work before attempting disk writes.
+        if let Err(error) = self.write_recovery() {
+            self.report_save_failure(&format!("Cannot create recovery draft: {error}"));
+            return;
+        }
+
+        if same_path {
+            let unchanged =
+                self.autosave_baseline
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|(source, state)| {
+                        source == path && state.matches(path).unwrap_or(false)
+                    });
+
+            if !unchanged {
+                self.report_save_failure(
+                    "The original note or its drawings changed outside                      InkNote, or could not be verified. Your recovery                      draft is protected. Use Ctrl+Shift+S to save a copy."
+                );
+                return;
+            }
+        }
+
         let text = self
             .buffer
             .text(&self.buffer.start_iter(), &self.buffer.end_iter(), true);
@@ -745,27 +888,37 @@ impl Editor {
 
         match ink::storage::save_note(path, text.as_str(), &strokes, &anchors) {
             Ok(()) => {
+                self.save_failed.set(false);
+
                 self.autosave_baseline.replace(
                     autosave::DiskState::read(path)
                         .ok()
                         .map(|state| (path.to_path_buf(), state)),
                 );
 
+                self.path.replace(Some(path.to_path_buf()));
+
                 self.ink.mark_saved();
                 self.finish_recovery();
-                self.notebook.refresh();
-                self.path.replace(Some(path.to_path_buf()));
+
                 self.buffer.set_modified(false);
                 self.clear_recovery();
+
+                // Avoid rebuilding the sidebar on every autosave.
+                if !same_path {
+                    self.notebook.refresh();
+                }
+
                 self.update_title();
             }
             Err(error) => {
-                self.show_error("Could not save file", &error.to_string());
+                self.report_save_failure(&error.to_string());
             }
         }
     }
 
     fn save(self: &Rc<Self>) {
+        self.save_failed.set(false);
         let path = self.path.borrow().clone();
 
         match path {
@@ -775,6 +928,10 @@ impl Editor {
     }
 
     fn choose_file(self: &Rc<Self>, saving: bool) {
+        self.choose_file_then(saving, || {});
+    }
+
+    fn choose_file_then(self: &Rc<Self>, saving: bool, after_save: impl FnOnce() + 'static) {
         let Some(window) = self.window.upgrade() else {
             return;
         };
@@ -806,7 +963,15 @@ impl Editor {
                 };
 
                 if saving {
+                    editor.save_failed.set(false);
                     editor.save_file(&path);
+
+                    if !editor.is_dirty()
+                        && !editor.save_failed.get()
+                        && editor.path.borrow().as_ref() == Some(&path)
+                    {
+                        after_save();
+                    }
                 } else {
                     editor.open_file(&path);
                 }
@@ -836,35 +1001,100 @@ impl Editor {
         }
     }
 
-    fn confirm_discard(self: &Rc<Self>, proceed: impl FnOnce() + 'static) {
-        if !self.buffer.is_modified() && !self.ink.is_modified() {
+    fn save_before_leaving(self: &Rc<Self>, proceed: impl FnOnce() + 'static) {
+        if self.ink.has_active_stroke() {
+            self.show_error("Drawing in progress", "Finish the current stroke first.");
+            return;
+        }
+
+        if !self.is_dirty() {
             proceed();
             return;
         }
 
+        let path = self.path.borrow().clone();
+
+        if let Some(path) = path {
+            // Recovered originals must be reviewed manually.
+            if self.recovered_from.borrow().is_some() {
+                self.show_error(
+                    "Review recovered note",
+                    "Review the recovered changes and press Save                      before leaving this note.",
+                );
+                return;
+            }
+
+            self.save_failed.set(false);
+            self.save_file(&path);
+
+            if !self.is_dirty() && !self.save_failed.get() {
+                proceed();
+            }
+        } else {
+            // Unnamed documents must be saved before leaving.
+            self.choose_file_then(true, proceed);
+        }
+    }
+
+    fn create_named_note(self: &Rc<Self>, after_create: impl FnOnce() + 'static) {
         let Some(window) = self.window.upgrade() else {
             return;
         };
 
-        let dialog = gtk::AlertDialog::builder()
-            .message("Unsaved changes")
-            .detail("Discard unsaved changes to text or drawings?")
+        let dialog = gtk::FileDialog::builder()
+            .title("Create new note")
             .modal(true)
             .build();
 
-        dialog.set_buttons(&["Cancel", "Discard"]);
-        dialog.set_cancel_button(0);
-        dialog.set_default_button(0);
+        dialog.set_initial_name(Some("Untitled.md"));
+
+        if let Some(folder) = self.notebook.folder() {
+            dialog.set_initial_folder(Some(&gio::File::for_path(folder)));
+        }
 
         let editor = Rc::clone(self);
 
-        dialog.choose(
+        dialog.save(
             Some(&window),
             gio::Cancellable::NONE,
             move |result| match result {
-                Ok(1) => proceed(),
+                Ok(file) => {
+                    let Some(mut path) = file.path() else {
+                        editor.show_error("Unsupported location", "Choose a local file.");
+                        return;
+                    };
+
+                    if !path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                    {
+                        let mut name = path.into_os_string();
+                        name.push(".md");
+                        path = PathBuf::from(name);
+                    }
+
+                    if editor.is_dirty() || editor.ink.has_active_stroke() {
+                        editor.show_error("Unsaved changes", "Save the current note first.");
+                        return;
+                    }
+
+                    match autosave::create_empty_note(&path) {
+                        Ok(()) => {
+                            editor.open_file(&path);
+                            editor.notebook.refresh();
+
+                            if editor.path.borrow().as_ref() == Some(&path) {
+                                after_create();
+                            }
+                        }
+                        Err(error) => {
+                            editor.show_error("Cannot create note", &error.to_string());
+                        }
+                    }
+                }
                 Err(error) if !dialog_cancelled(&error) => {
-                    editor.show_error("Dialog failed", &error.to_string());
+                    editor.show_error("Cannot create note", &error.to_string());
                 }
                 _ => {}
             },
@@ -985,27 +1215,32 @@ fn build_ui(app: &gtk::Application) {
 
     let eraser_button = ui::tool_button("Eraser", ui::ToolIcon::Eraser, &type_button);
 
-    let autosave_button = gtk::ToggleButton::with_label("Autosave");
+    let save_status = gtk::Label::new(Some("Saved"));
 
-    autosave_button.set_tooltip_text(Some("Automatically save existing notes after changes."));
+    let save_indicator = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+
+    save_indicator.append(&ui::icon_widget(ui::ToolIcon::Autosave));
+
+    save_indicator.append(&save_status);
+    save_indicator.set_margin_start(6);
+    save_indicator.set_margin_end(6);
+    save_indicator.set_valign(gtk::Align::Center);
+
+    save_indicator.set_tooltip_text(Some("Autosave is always enabled"));
 
     header.pack_end(&save_button);
-    header.pack_end(&autosave_button);
+    header.pack_end(&save_indicator);
 
     pen_color.set_size_request(-1, 44);
     pen_width.set_size_request(-1, 44);
-    autosave_button.set_size_request(-1, 44);
 
     ui::decorate_selectors(&pen_color, &pen_width);
-
-    ui::decorate_header(&autosave_button, "Autosave", ui::ToolIcon::Autosave, true);
 
     header.add_css_class("ink-header");
 
     sidebar_button.add_css_class("ink-header-action");
     open_button.add_css_class("ink-header-action");
     save_button.add_css_class("ink-header-action");
-    autosave_button.add_css_class("ink-header-action");
 
     let (workspace, toolbars) = ui::workspace(
         &layout,
@@ -1043,22 +1278,11 @@ fn build_ui(app: &gtk::Application) {
         ink,
         notebook,
         recovery: recovery::Recovery::default(),
-        autosave_button: autosave_button.clone(),
+        save_status,
+        save_failed: std::cell::Cell::new(false),
         autosave_baseline: RefCell::new(None),
         recovered_from: RefCell::new(None),
     });
-
-    {
-        let weak = Rc::downgrade(&editor);
-
-        autosave_button.connect_toggled(move |button| {
-            if button.is_active()
-                && let Some(editor) = weak.upgrade()
-            {
-                editor.schedule_recovery();
-            }
-        });
-    }
 
     for (button, tool) in [
         (&pen_button, ink::PenTool::Pen),
@@ -1202,7 +1426,7 @@ fn build_ui(app: &gtk::Application) {
         add_action(&window, "open", move || {
             let next = Rc::clone(&editor);
 
-            editor.confirm_discard(move || {
+            editor.save_before_leaving(move || {
                 next.choose_file(false);
             });
         });
@@ -1229,7 +1453,12 @@ fn build_ui(app: &gtk::Application) {
         let sidebar_width = Rc::clone(&sidebar_width);
 
         window.connect_close_request(move |window| {
-            if !editor.buffer.is_modified() && !editor.ink.is_modified() {
+            if editor.ink.has_active_stroke() {
+                editor.show_error("Drawing in progress", "Finish the current stroke first.");
+                return glib::Propagation::Stop;
+            }
+
+            if !editor.is_dirty() {
                 if remember {
                     editor.save_workspace(window, sidebar_width.get());
                 }
@@ -1238,13 +1467,10 @@ fn build_ui(app: &gtk::Application) {
                 return glib::Propagation::Proceed;
             }
 
-            let next = Rc::clone(&editor);
             let window = window.downgrade();
 
-            editor.confirm_discard(move || {
+            editor.save_before_leaving(move || {
                 if let Some(window) = window.upgrade() {
-                    next.ink.clear();
-                    next.buffer.set_modified(false);
                     window.close();
                 }
             });
@@ -1257,7 +1483,11 @@ fn build_ui(app: &gtk::Application) {
         let editor = Rc::clone(&editor);
 
         add_action(&window, "notebook", move || {
-            editor.choose_notebook();
+            let next = Rc::clone(&editor);
+
+            editor.save_before_leaving(move || {
+                next.choose_notebook();
+            });
         });
     }
 
@@ -1285,12 +1515,12 @@ fn build_ui(app: &gtk::Application) {
             let next = Rc::clone(&editor);
             let type_button = type_button.clone();
 
-            editor.confirm_discard(move || {
-                next.new_note();
-
-                if let Some(button) = type_button.upgrade() {
-                    button.set_active(true);
-                }
+            editor.save_before_leaving(move || {
+                next.create_named_note(move || {
+                    if let Some(button) = type_button.upgrade() {
+                        button.set_active(true);
+                    }
+                });
             });
         });
     }
@@ -1378,7 +1608,7 @@ fn build_ui(app: &gtk::Application) {
 
             let next = Rc::clone(&editor);
 
-            editor.confirm_discard(move || {
+            editor.save_before_leaving(move || {
                 next.open_file(&path);
 
                 if next.path.borrow().as_ref() == Some(&path)

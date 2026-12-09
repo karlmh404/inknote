@@ -129,9 +129,54 @@ pub(crate) fn load_note(path: &Path) -> io::Result<LoadedNote> {
 pub(crate) struct RecoveryDraft {
     version: u32,
     pub(crate) source: Option<PathBuf>,
+
+    #[serde(default)]
+    baseline: Option<String>,
     pub(crate) markdown: String,
     pub(crate) strokes: Vec<Stroke>,
     pub(crate) anchors: Vec<AnchorRecord>,
+}
+
+impl RecoveryDraft {
+    pub(crate) fn matches_saved(&self) -> bool {
+        let Some(path) = self.source.as_ref() else {
+            return false;
+        };
+
+        if !path.is_absolute() {
+            return false;
+        }
+
+        let Ok(before) = crate::autosave::DiskState::read(path) else {
+            return false;
+        };
+
+        let Ok(note) = load_note(path) else {
+            return false;
+        };
+
+        note.markdown == self.markdown
+            && note.strokes == self.strokes
+            && note.anchors.as_deref().unwrap_or(&[]) == self.anchors.as_slice()
+            && before.matches(path).unwrap_or(false)
+    }
+
+    pub(crate) fn safe_original(&self) -> Option<(PathBuf, crate::autosave::DiskState)> {
+        let path = self.source.as_ref()?;
+
+        if !path.is_absolute() {
+            return None;
+        }
+
+        let expected = self.baseline.as_ref()?;
+        let state = crate::autosave::DiskState::read(path).ok()?;
+
+        if state.fingerprint()?.as_str() != expected.as_str() {
+            return None;
+        }
+
+        Some((path.clone(), state))
+    }
 }
 
 pub(crate) fn decode_recovery(content: &str) -> io::Result<RecoveryDraft> {
@@ -159,6 +204,7 @@ pub(crate) fn recovery_json(
     markdown: &str,
     strokes: &[Stroke],
     anchors: &[AnchorRecord],
+    baseline: Option<&str>,
 ) -> io::Result<String> {
     validate_anchors(markdown, strokes, anchors)?;
 
@@ -170,6 +216,7 @@ pub(crate) fn recovery_json(
     struct Draft<'a> {
         version: u32,
         source: Option<&'a Path>,
+        baseline: Option<&'a str>,
         markdown: &'a str,
         strokes: &'a [Stroke],
         anchors: &'a [AnchorRecord],
@@ -178,6 +225,7 @@ pub(crate) fn recovery_json(
     serde_json::to_string(&Draft {
         version: FORMAT_VERSION,
         source,
+        baseline,
         markdown,
         strokes,
         anchors,
@@ -260,12 +308,57 @@ mod tests {
     }
 
     #[test]
+    fn redundant_recovery_matches_saved_note() {
+        let path = temporary_note();
+
+        save_note(&path, "Saved text", &[], &[]).unwrap();
+
+        let json = recovery_json(Some(&path), "Saved text", &[], &[], None).unwrap();
+
+        let draft = decode_recovery(&json).unwrap();
+
+        assert!(draft.matches_saved());
+
+        save_note(&path, "Changed text", &[], &[]).unwrap();
+
+        assert!(!draft.matches_saved());
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn recovery_original_requires_matching_baseline() {
+        let path = temporary_note();
+
+        save_note(&path, "Original", &[], &[]).unwrap();
+
+        let baseline = crate::autosave::DiskState::read(&path)
+            .unwrap()
+            .fingerprint()
+            .unwrap();
+
+        let json =
+            recovery_json(Some(&path), "Unsaved changes", &[], &[], Some(&baseline)).unwrap();
+
+        let draft = decode_recovery(&json).unwrap();
+
+        assert!(!draft.matches_saved());
+        assert!(draft.safe_original().is_some());
+
+        save_note(&path, "External changes", &[], &[]).unwrap();
+
+        assert!(draft.safe_original().is_none());
+
+        cleanup(&path);
+    }
+
+    #[test]
     fn recovery_preserves_text_and_ink() {
         let strokes = vec![Stroke::from(vec![(10.0, 20.0)])];
 
         let anchors = vec![anchor()];
 
-        let json = recovery_json(None, "# Recovered", &strokes, &anchors).unwrap();
+        let json = recovery_json(None, "# Recovered", &strokes, &anchors, None).unwrap();
 
         let draft = decode_recovery(&json).unwrap();
 

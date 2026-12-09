@@ -19,6 +19,7 @@ enum Style {
     Italic,
     Strike,
     Code,
+    Task,
     CodeBlock,
 }
 
@@ -46,6 +47,8 @@ fn parse(text: &str) -> Vec<Span> {
             Event::Start(Tag::Strikethrough) => Style::Strike,
 
             Event::Code(_) => Style::Code,
+
+            Event::TaskListMarker(_) => Style::Task,
             Event::Start(Tag::CodeBlock(_)) => Style::CodeBlock,
 
             _ => continue,
@@ -85,7 +88,7 @@ fn character_range(offsets: &[usize], range: &Range<usize>) -> Option<Range<i32>
     Some(i32::try_from(start).ok()?..i32::try_from(end).ok()?)
 }
 
-fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 7] {
+fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 8] {
     let tags = [
         gtk::TextTag::builder()
             .name("ink-md-h1")
@@ -117,6 +120,11 @@ fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 7] {
         gtk::TextTag::builder()
             .name("ink-md-code")
             .family("monospace")
+            .build(),
+        gtk::TextTag::builder()
+            .name("ink-md-task")
+            .family("monospace")
+            .weight(700)
             .build(),
     ];
 
@@ -187,7 +195,7 @@ fn marker_ranges(style: Style, text: &str) -> Vec<Range<usize>> {
             &text[..opening]
         }
 
-        Style::CodeBlock => return Vec::new(),
+        Style::Task | Style::CodeBlock => return Vec::new(),
     };
 
     let size = marker.len();
@@ -302,6 +310,141 @@ impl Visibility {
     }
 }
 
+fn toggle_value(marker: &str) -> Option<&'static str> {
+    match marker {
+        "[ ]" => Some("x"),
+        "[x]" | "[X]" => Some(" "),
+        _ => None,
+    }
+}
+
+fn task_at_position(view: &sourceview5::View, tag: &gtk::TextTag, x: f64, y: f64) -> Option<i32> {
+    if !view.is_editable() {
+        return None;
+    }
+
+    let (x, y) = view.window_to_buffer_coords(
+        gtk::TextWindowType::Widget,
+        x.round() as i32,
+        y.round() as i32,
+    );
+
+    let (iter, _) = view.iter_at_position(x, y)?;
+
+    // Only parser-recognized task markers are interactive.
+    if !iter.has_tag(tag) {
+        return None;
+    }
+
+    let buffer = view.buffer();
+    let offset = iter.offset();
+
+    // All three characters of [ ] or [x] are tappable.
+    for start in offset.saturating_sub(2).max(0)..=offset {
+        if start + 3 > buffer.char_count() {
+            continue;
+        }
+
+        let first = buffer.iter_at_offset(start);
+        let last = buffer.iter_at_offset(start + 3);
+
+        if !first.has_tag(tag) {
+            continue;
+        }
+
+        let marker = buffer.text(&first, &last, true);
+
+        if toggle_value(marker.as_str()).is_some() {
+            return Some(start);
+        }
+    }
+
+    None
+}
+
+fn toggle_task(buffer: &gtk::TextBuffer, offset: i32) -> bool {
+    if offset < 0 || offset + 3 > buffer.char_count() {
+        return false;
+    }
+
+    let first = buffer.iter_at_offset(offset);
+    let last = buffer.iter_at_offset(offset + 3);
+
+    let marker = buffer.text(&first, &last, true);
+
+    let Some(value) = toggle_value(marker.as_str()) else {
+        return false;
+    };
+
+    let mut start = buffer.iter_at_offset(offset + 1);
+    let mut end = buffer.iter_at_offset(offset + 2);
+
+    // One checkbox toggle is one unified history operation.
+    buffer.begin_user_action();
+
+    buffer.delete(&mut start, &mut end);
+    buffer.insert(&mut start, value);
+
+    buffer.end_user_action();
+
+    true
+}
+
+fn install_task_interaction(view: &sourceview5::View, tag: &gtk::TextTag) {
+    let click = gtk::GestureClick::new();
+
+    click.set_button(1);
+    click.set_propagation_phase(gtk::PropagationPhase::Capture);
+
+    let pressed = Rc::new(Cell::new(None));
+
+    {
+        let pressed = Rc::clone(&pressed);
+        let weak = view.downgrade();
+        let tag = tag.clone();
+
+        click.connect_pressed(move |gesture, _, x, y| {
+            pressed.set(None);
+
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+
+            if let Some(offset) = task_at_position(&view, &tag, x, y) {
+                pressed.set(Some((offset, x, y)));
+
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+            }
+        });
+    }
+
+    {
+        let weak = view.downgrade();
+        let tag = tag.clone();
+
+        click.connect_released(move |_, _, x, y| {
+            let Some((offset, start_x, start_y)) = pressed.take() else {
+                return;
+            };
+
+            // Do not toggle when the finger has moved.
+            if (x - start_x).hypot(y - start_y) > 10.0 {
+                return;
+            }
+
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+
+            if task_at_position(&view, &tag, x, y) == Some(offset) {
+                toggle_task(&view.buffer(), offset);
+            }
+        });
+    }
+
+    view.add_controller(click);
+}
+
 pub(crate) fn install(
     view: &sourceview5::View,
     type_button: &gtk::ToggleButton,
@@ -314,6 +457,8 @@ pub(crate) fn install(
     }
 
     let tags = create_tags(&buffer);
+
+    install_task_interaction(view, &tags[Style::Task as usize]);
 
     let hidden = gtk::TextTag::builder()
         .name("ink-md-hidden")
@@ -447,6 +592,75 @@ pub(crate) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkbox_values_toggle_in_both_directions() {
+        assert_eq!(toggle_value("[ ]"), Some("x"));
+        assert_eq!(toggle_value("[x]"), Some(" "));
+        assert_eq!(toggle_value("[X]"), Some(" "));
+        assert_eq!(toggle_value("[a]"), None);
+    }
+
+    #[test]
+    fn recognizes_markdown_checkboxes() {
+        let text = "- [ ] Mechanics\n- [x] Robotics\n";
+
+        let tasks: Vec<_> = parse(text)
+            .into_iter()
+            .filter(|span| span.style == Style::Task)
+            .collect();
+
+        assert_eq!(tasks.len(), 2);
+
+        assert_eq!(&text[tasks[0].range.clone()], "[ ]",);
+
+        assert_eq!(&text[tasks[1].range.clone()], "[x]",);
+    }
+
+    #[test]
+    fn ignores_checkbox_like_plain_text() {
+        let text = "Ordinary [ ] text and `[x]` code.";
+
+        assert!(parse(text).iter().all(|span| span.style != Style::Task));
+    }
+
+    #[test]
+    fn ignores_checkboxes_inside_code_blocks() {
+        let text = "```\n- [ ] Example\n```\n";
+
+        assert!(parse(text).iter().all(|span| span.style != Style::Task));
+    }
+
+    #[test]
+    fn checkbox_offsets_support_unicode() {
+        let text = "Échantillonnage\n\n- [ ] Révision\n";
+
+        let offsets = byte_offsets(text);
+
+        let task = parse(text)
+            .into_iter()
+            .find(|span| span.style == Style::Task)
+            .unwrap();
+
+        let range = character_range(&offsets, &task.range).unwrap();
+
+        assert_eq!(range.end - range.start, 3);
+
+        assert_eq!(
+            text.chars()
+                .skip(range.start as usize)
+                .take(3)
+                .collect::<String>(),
+            "[ ]",
+        );
+    }
+
+    #[test]
+    fn checkbox_markers_remain_visible() {
+        assert!(marker_ranges(Style::Task, "[ ]").is_empty());
+
+        assert!(marker_ranges(Style::Task, "[x]").is_empty());
+    }
 
     #[test]
     fn hides_heading_prefix() {

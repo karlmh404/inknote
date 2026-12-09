@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-const SAVE_INTERVAL: u32 = 5;
+const SAVE_INTERVAL: u32 = 1;
 
 #[derive(Default)]
 pub(crate) struct Recovery {
@@ -92,15 +92,40 @@ pub(crate) fn retire_draft(path: &Path, original: &str) -> io::Result<()> {
 
 impl Recovery {
     pub(crate) fn drafts(&self) -> io::Result<Vec<PathBuf>> {
-        drafts_in(&recovery_root()?, self.directory.borrow().as_deref())
+        let mut drafts = drafts_in(&recovery_root()?, self.directory.borrow().as_deref())?;
+
+        drafts.retain(|path| {
+            let Ok(original) = fs::read_to_string(path) else {
+                return true;
+            };
+
+            let Ok(draft) = crate::ink::storage::decode_recovery(&original) else {
+                return true;
+            };
+
+            if !draft.matches_saved() {
+                return true;
+            }
+
+            // Keep the draft if safe removal fails.
+            match retire_draft(path, &original) {
+                Ok(()) => false,
+                Err(error) => {
+                    eprintln!("Cannot retire redundant draft: {error}");
+                    true
+                }
+            }
+        });
+
+        Ok(drafts)
     }
 
     pub(crate) fn schedule(&self, callback: impl FnOnce() + 'static) {
         let mut pending = self.pending.borrow_mut();
 
         if pending.is_none() {
-            *pending = Some(glib::timeout_add_seconds_local_once(
-                SAVE_INTERVAL,
+            *pending = Some(glib::timeout_add_local_once(
+                std::time::Duration::from_secs(u64::from(SAVE_INTERVAL)),
                 callback,
             ));
         }
