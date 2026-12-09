@@ -102,12 +102,178 @@ pub(super) fn note(source: &Path) -> io::Result<PathBuf> {
     Err(io::Error::other("Cannot find an available duplicate name"))
 }
 
+fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
+    let mut pending = vec![(source.to_path_buf(), target.to_path_buf())];
+
+    while let Some((source, target)) = pending.pop() {
+        if !fs::symlink_metadata(&source)?.is_dir() {
+            return Err(io::Error::other("Invalid source directory"));
+        }
+
+        for entry in fs::read_dir(&source)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let destination = target.join(entry.file_name());
+
+            if kind.is_dir() {
+                fs::create_dir(&destination)?;
+
+                pending.push((entry.path(), destination));
+            } else if kind.is_file() {
+                copy_new(&entry.path(), &destination)?;
+            } else {
+                return Err(io::Error::other(format!(
+                    "Unsupported file: {}",
+                    entry.path().display()
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub(super) fn folder(source: &Path) -> io::Result<PathBuf> {
+    if !fs::symlink_metadata(source)?.is_dir() {
+        return Err(io::Error::other("Invalid source folder"));
+    }
+
+    let parent = source
+        .parent()
+        .ok_or_else(|| io::Error::other("Invalid folder location"))?;
+
+    let name = source
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| io::Error::other("Invalid folder name"))?;
+
+    for index in 1..=10_000 {
+        let suffix = if index == 1 {
+            String::new()
+        } else {
+            format!(" {index}")
+        };
+
+        let target = parent.join(format!("{name} copy{suffix}"));
+
+        match fs::create_dir(&target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+
+        if let Err(error) = copy_tree(source, &target) {
+            if let Err(cleanup) = fs::remove_dir_all(&target) {
+                return Err(io::Error::other(format!(
+                    "Duplication failed: {error}. \
+                     Cleanup failed: {cleanup}"
+                )));
+            }
+
+            return Err(error);
+        }
+
+        return Ok(target);
+    }
+
+    Err(io::Error::other(
+        "Cannot find an available duplicate folder name",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn temporary_folder() -> PathBuf {
         gtk::glib::mkdtemp(std::env::temp_dir().join("inknote-XXXXXX")).unwrap()
+    }
+
+    #[test]
+    fn duplicates_nested_folders_and_ink() {
+        let root = temporary_folder();
+        let source = root.join("Engineering");
+        let nested = source.join("Projects");
+
+        fs::create_dir_all(&nested).unwrap();
+
+        let original = nested.join("Robotics.md");
+
+        fs::write(&original, "# Robotics").unwrap();
+        fs::write(sidecar_path(&original), "ink data").unwrap();
+
+        let target = folder(&source).unwrap();
+        let duplicate = target.join("Projects/Robotics.md");
+
+        assert_eq!(target, root.join("Engineering copy"));
+
+        assert_eq!(fs::read_to_string(&duplicate).unwrap(), "# Robotics",);
+
+        assert_eq!(
+            fs::read_to_string(sidecar_path(&duplicate)).unwrap(),
+            "ink data",
+        );
+
+        assert!(original.exists());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn duplicates_empty_folder() {
+        let root = temporary_folder();
+        let source = root.join("Empty");
+
+        fs::create_dir(&source).unwrap();
+
+        let target = folder(&source).unwrap();
+
+        assert!(target.is_dir());
+        assert_eq!(fs::read_dir(target).unwrap().count(), 0);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn repeated_folder_duplicates_preserve_existing_data() {
+        let root = temporary_folder();
+        let source = root.join("Engineering");
+
+        fs::create_dir(&source).unwrap();
+
+        let first = folder(&source).unwrap();
+
+        fs::write(first.join("Keep.md"), "keep me").unwrap();
+
+        let second = folder(&source).unwrap();
+
+        assert_eq!(second, root.join("Engineering copy 2"),);
+
+        assert_eq!(
+            fs::read_to_string(first.join("Keep.md")).unwrap(),
+            "keep me",
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn folder_duplication_rejects_symbolic_links() {
+        let root = temporary_folder();
+        let source = root.join("Engineering");
+
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("Note.md"), "original").unwrap();
+
+        std::os::unix::fs::symlink(&root, source.join("Link")).unwrap();
+
+        assert!(folder(&source).is_err());
+        assert!(!root.join("Engineering copy").exists());
+        assert!(source.join("Note.md").exists());
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

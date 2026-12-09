@@ -531,18 +531,18 @@ impl Notebook {
         Ok(target)
     }
 
-    pub(crate) fn duplicate_note(&self, entry: &Entry) -> io::Result<PathBuf> {
+    pub(crate) fn duplicate_entry(&self, entry: &Entry) -> io::Result<PathBuf> {
         let root = self
             .root()
             .ok_or_else(|| io::Error::other("Open a notebook first"))?;
 
         checked_entry(&root, entry)?;
 
-        if entry.is_folder() {
-            return Err(io::Error::other("Select a note"));
-        }
-
-        let target = duplicate::note(entry.path())?;
+        let target = if entry.is_folder() {
+            duplicate::folder(entry.path())?
+        } else {
+            duplicate::note(entry.path())?
+        };
 
         self.refresh();
 
@@ -777,9 +777,7 @@ impl Notebook {
             let model = gtk::gio::Menu::new();
             model.append(Some("Rename"), Some("entry.rename"));
 
-            if !entry.is_folder() {
-                model.append(Some("Duplicate"), Some("entry.duplicate"));
-            }
+            model.append(Some("Duplicate"), Some("entry.duplicate"));
             model.append(Some("Move to…"), Some("entry.move"));
             model.append(Some("Move to Trash"), Some("entry.trash"));
 

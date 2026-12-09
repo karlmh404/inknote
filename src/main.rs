@@ -243,8 +243,8 @@ impl Editor {
             return;
         }
 
-        if let Err(error) = self.notebook.duplicate_note(entry) {
-            self.show_error("Cannot duplicate note", &error.to_string());
+        if let Err(error) = self.notebook.duplicate_entry(entry) {
+            self.show_error("Cannot duplicate entry", &error.to_string());
         }
     }
 
