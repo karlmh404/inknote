@@ -24,6 +24,7 @@ enum Style {
     Strike,
     Code,
     Task,
+    Rule,
     CodeBlock,
 }
 
@@ -57,6 +58,7 @@ fn parse(text: &str) -> Vec<Span> {
             Event::Code(_) => Style::Code,
 
             Event::TaskListMarker(_) => Style::Task,
+            Event::Rule => Style::Rule,
             Event::Start(Tag::CodeBlock(_)) => Style::CodeBlock,
 
             _ => continue,
@@ -143,7 +145,7 @@ fn task_prefix_start(text: &str, marker_start: usize) -> usize {
     }
 }
 
-fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 12] {
+fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 13] {
     let tags = [
         gtk::TextTag::builder()
             .name("ink-md-h1")
@@ -197,6 +199,11 @@ fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 12] {
             .family("monospace")
             .build(),
         gtk::TextTag::builder().name("ink-md-task").build(),
+        gtk::TextTag::builder()
+            .name("ink-md-rule")
+            .pixels_above_lines(12)
+            .pixels_below_lines(0)
+            .build(),
     ];
 
     let table = buffer.tag_table();
@@ -286,6 +293,9 @@ fn marker_ranges(style: Style, text: &str) -> Vec<Range<usize>> {
             &text[..opening]
         }
 
+        Style::Rule => {
+            return std::iter::once(0..text.len()).collect();
+        }
         Style::Task | Style::CodeBlock => return Vec::new(),
     };
 
@@ -700,11 +710,106 @@ fn rounded_square(cr: &gtk::cairo::Context, x: f64, y: f64, size: f64) {
     cr.close_path();
 }
 
+fn draw_horizontal_rules(
+    view: &gtk::TextView,
+    canvas: &gtk::DrawingArea,
+    cr: &gtk::cairo::Context,
+) {
+    let buffer = view.buffer();
+
+    let Some(tag) = buffer.tag_table().lookup("ink-md-rule") else {
+        return;
+    };
+
+    let Some(hidden) = buffer.tag_table().lookup("ink-md-hidden") else {
+        return;
+    };
+
+    let Some(origin) = view.compute_point(canvas, &gtk::graphene::Point::new(0.0, 0.0)) else {
+        return;
+    };
+
+    if cr.save().is_err() {
+        return;
+    }
+
+    cr.translate(f64::from(origin.x()), f64::from(origin.y()));
+
+    let visible = view.visible_rect();
+
+    let (mut start, _) = view.line_at_y(visible.y());
+    start.set_line_offset(0);
+
+    let (last, _) = view.line_at_y(visible.y() + visible.height());
+
+    let color = view.color();
+
+    cr.set_source_rgba(
+        f64::from(color.red()),
+        f64::from(color.green()),
+        f64::from(color.blue()),
+        0.30,
+    );
+
+    cr.set_line_width(1.0);
+
+    loop {
+        if !start.has_tag(&tag) && !start.forward_to_tag_toggle(Some(&tag)) {
+            break;
+        }
+
+        if start.is_end() || start.line() > last.line() {
+            break;
+        }
+
+        let mut end = start;
+
+        if !end.forward_to_tag_toggle(Some(&tag)) {
+            end = buffer.end_iter();
+        }
+
+        if end.offset() <= start.offset() {
+            break;
+        }
+
+        if start.has_tag(&hidden) {
+            let (line_y, height) = view.line_yrange(&start);
+
+            let (x1, y) = view.buffer_to_window_coords(
+                gtk::TextWindowType::Widget,
+                view.left_margin(),
+                line_y + height / 2,
+            );
+
+            let (x2, _) = view.buffer_to_window_coords(
+                gtk::TextWindowType::Widget,
+                visible.x() + visible.width() - view.right_margin(),
+                line_y,
+            );
+
+            if x2 > x1 {
+                let y = f64::from(y) + 0.5;
+
+                cr.move_to(f64::from(x1), y);
+                cr.line_to(f64::from(x2), y);
+
+                let _ = cr.stroke();
+            }
+        }
+
+        start = end;
+    }
+
+    let _ = cr.restore();
+}
+
 pub(crate) fn draw_task_checkboxes(
     view: &gtk::TextView,
     canvas: &gtk::DrawingArea,
     cr: &gtk::cairo::Context,
 ) {
+    draw_horizontal_rules(view, canvas, cr);
+
     let Some(tag) = view.buffer().tag_table().lookup("ink-md-task") else {
         return;
     };
@@ -1435,6 +1540,38 @@ mod tests {
         let ranges = vec![0..5, 10..15];
 
         assert!(subtract_hidden_ranges(&ranges, &ranges,).is_empty());
+    }
+
+    #[test]
+    fn recognizes_horizontal_rules() {
+        for marker in ["---", "***", "___", "* * *"] {
+            let spans = parse(marker);
+
+            assert_eq!(spans.len(), 1);
+            assert_eq!(spans[0].style, Style::Rule);
+        }
+    }
+
+    #[test]
+    fn horizontal_rules_use_live_concealment() {
+        assert_eq!(
+            marker_ranges(Style::Rule, "---"),
+            std::iter::once(0..3).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn horizontal_rules_are_not_parsed_inside_code() {
+        let spans = parse("```\n---\n```\n");
+
+        assert!(spans.iter().all(|span| span.style != Style::Rule));
+    }
+
+    #[test]
+    fn setext_headings_are_not_horizontal_rules() {
+        let spans = parse("Heading\n---");
+
+        assert!(spans.iter().all(|span| span.style != Style::Rule));
     }
 
     #[test]

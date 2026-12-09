@@ -35,6 +35,7 @@ impl Block {
 enum Format {
     Inline(&'static str),
     Block(Block),
+    Divider,
 }
 
 pub(crate) fn install(workspace: &gtk::Box, view: &gtk::TextView, type_button: &gtk::ToggleButton) {
@@ -42,7 +43,7 @@ pub(crate) fn install(workspace: &gtk::Box, view: &gtk::TextView, type_button: &
 
     toolbar.set_selection_mode(gtk::SelectionMode::None);
     toolbar.set_min_children_per_line(1);
-    toolbar.set_max_children_per_line(11);
+    toolbar.set_max_children_per_line(12);
     toolbar.set_column_spacing(4);
     toolbar.set_row_spacing(2);
     toolbar.set_halign(gtk::Align::Center);
@@ -59,6 +60,7 @@ pub(crate) fn install(workspace: &gtk::Box, view: &gtk::TextView, type_button: &
         ("☐", "Checklist", Format::Block(Block::Checklist)),
         ("&lt;/&gt;", "Inline code", Format::Inline("`")),
         ("❝", "Blockquote", Format::Block(Block::Quote)),
+        ("―", "Horizontal divider", Format::Divider),
     ];
 
     for (symbol, description, format) in controls {
@@ -94,6 +96,9 @@ pub(crate) fn install(workspace: &gtk::Box, view: &gtk::TextView, type_button: &
                 }
                 Format::Block(block) => {
                     format_lines(&buffer, block);
+                }
+                Format::Divider => {
+                    insert_divider(&buffer);
                 }
             }
 
@@ -354,6 +359,31 @@ fn install_list_continuation(view: &gtk::TextView) {
     });
 
     view.add_controller(keys);
+}
+
+fn insert_divider(buffer: &gtk::TextBuffer) {
+    let mut position = if let Some((_, end)) = buffer.selection_bounds() {
+        end
+    } else {
+        buffer.iter_at_offset(buffer.cursor_position())
+    };
+
+    if !position.ends_line() {
+        position.forward_to_line_end();
+    }
+
+    let marker = if position.starts_line() {
+        "\n---\n\n"
+    } else {
+        "\n\n---\n\n"
+    };
+
+    buffer.begin_user_action();
+
+    buffer.insert(&mut position, marker);
+    buffer.place_cursor(&position);
+
+    buffer.end_user_action();
 }
 
 fn wrap_selection(buffer: &gtk::TextBuffer, marker: &str) {
