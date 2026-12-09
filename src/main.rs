@@ -238,6 +238,16 @@ impl Editor {
         }
     }
 
+    fn duplicate_entry(&self, entry: &notebook::Entry) {
+        if !self.file_actions_ready() {
+            return;
+        }
+
+        if let Err(error) = self.notebook.duplicate_note(entry) {
+            self.show_error("Cannot duplicate note", &error.to_string());
+        }
+    }
+
     fn request_trash(self: &Rc<Self>, entry: notebook::Entry) {
         if !self.file_actions_ready() {
             return;
@@ -1248,6 +1258,9 @@ fn build_ui(app: &gtk::Application) {
                     match action {
                         notebook::ContextAction::Rename => {
                             editor.request_rename(entry);
+                        }
+                        notebook::ContextAction::Duplicate => {
+                            editor.duplicate_entry(&entry);
                         }
                         notebook::ContextAction::Trash => {
                             editor.request_trash(entry);

@@ -1,3 +1,4 @@
+mod duplicate;
 mod rename;
 mod search;
 mod trash;
@@ -19,6 +20,7 @@ pub(crate) enum Entry {
 #[derive(Clone, Copy)]
 pub(crate) enum ContextAction {
     Rename,
+    Duplicate,
     Trash,
 }
 
@@ -505,6 +507,24 @@ impl Notebook {
         Ok(target)
     }
 
+    pub(crate) fn duplicate_note(&self, entry: &Entry) -> io::Result<PathBuf> {
+        let root = self
+            .root()
+            .ok_or_else(|| io::Error::other("Open a notebook first"))?;
+
+        checked_entry(&root, entry)?;
+
+        if entry.is_folder() {
+            return Err(io::Error::other("Select a note"));
+        }
+
+        let target = duplicate::note(entry.path())?;
+
+        self.refresh();
+
+        Ok(target)
+    }
+
     pub(crate) fn trash_entry(&self, entry: &Entry) -> io::Result<()> {
         let root = self
             .root()
@@ -713,6 +733,10 @@ impl Notebook {
 
             let model = gtk::gio::Menu::new();
             model.append(Some("Rename"), Some("entry.rename"));
+
+            if !entry.is_folder() {
+                model.append(Some("Duplicate"), Some("entry.duplicate"));
+            }
             model.append(Some("Move to Trash"), Some("entry.trash"));
 
             let menu = gtk::MenuButton::new();
@@ -730,6 +754,7 @@ impl Notebook {
 
             for (name, operation) in [
                 ("rename", ContextAction::Rename),
+                ("duplicate", ContextAction::Duplicate),
                 ("trash", ContextAction::Trash),
             ] {
                 let action = gtk::gio::SimpleAction::new(name, None);
