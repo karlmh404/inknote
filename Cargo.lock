@@ -491,7 +491,6 @@ name = "inknote"
 version = "0.1.0"
 dependencies = [
  "gtk4",
- "latex-rust",
  "pangocairo",
  "pulldown-cmark",
  "serde",
@@ -505,15 +504,6 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
-
-[[package]]
-name = "latex-rust"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e1aa9818513d37299364625e806f7813471e91550a6a8cefdf75bbab2e14871"
-dependencies = [
- "ttf-parser",
-]
 
 [[package]]
 name = "libc"
@@ -1000,12 +990,6 @@ name = "toml_writer"
 version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
-
-[[package]]
-name = "ttf-parser"
-version = "0.25.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
 name = "unicase"

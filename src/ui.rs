@@ -134,7 +134,7 @@ pub(crate) fn workspace(layout: &gtk::Paned, controls: &[&gtk::Widget]) -> (gtk:
     toolbar.set_orientation(gtk::Orientation::Horizontal);
 
     toolbar.set_min_children_per_line(1);
-    toolbar.set_max_children_per_line(8);
+    toolbar.set_max_children_per_line(10);
     toolbar.set_homogeneous(false);
     toolbar.set_column_spacing(8);
     toolbar.set_row_spacing(6);

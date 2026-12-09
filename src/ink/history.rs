@@ -4,14 +4,15 @@ use super::text_history::TextEdit;
 const HISTORY_LIMIT: usize = 100;
 
 pub(super) struct Entry<A> {
-    index: usize,
-    stroke: Stroke,
-    anchor: A,
+    pub(super) index: usize,
+    pub(super) stroke: Stroke,
+    pub(super) anchor: A,
 }
 
 pub(super) enum Edit<A> {
     Remove(Vec<usize>),
     Insert(Vec<Entry<A>>),
+    Replace(Vec<Entry<A>>),
 }
 
 impl<A> Edit<A> {
@@ -30,6 +31,27 @@ impl<A> Edit<A> {
         assert_eq!(strokes.len(), anchors.len());
 
         match self {
+            Self::Replace(entries) => {
+                let mut inverse = Vec::new();
+
+                for mut entry in entries {
+                    thaw(&mut entry.anchor);
+
+                    let stroke = std::mem::replace(&mut strokes[entry.index], entry.stroke);
+
+                    let mut anchor = std::mem::replace(&mut anchors[entry.index], entry.anchor);
+
+                    freeze(&mut anchor);
+
+                    inverse.push(Entry {
+                        index: entry.index,
+                        stroke,
+                        anchor,
+                    });
+                }
+
+                Self::Replace(inverse)
+            }
             Self::Remove(indices) => {
                 let mut entries = Vec::with_capacity(indices.len());
 
@@ -148,6 +170,33 @@ mod tests {
 
     fn stroke(x: f64) -> Stroke {
         Stroke::from(vec![(x, 20.0)])
+    }
+
+    #[test]
+    fn transformed_strokes_restore_original_anchors() {
+        let mut strokes = vec![stroke(10.0)];
+        let mut anchors = vec![100];
+        let mut history = History::default();
+
+        let inverse = Edit::Replace(vec![Entry {
+            index: 0,
+            stroke: stroke(50.0),
+            anchor: 200,
+        }])
+        .apply(&mut strokes, &mut anchors);
+
+        history.record(inverse);
+
+        assert_eq!(strokes, vec![stroke(50.0)]);
+        assert_eq!(anchors, vec![200]);
+
+        assert!(history.step(false, &mut strokes, &mut anchors));
+        assert_eq!(strokes, vec![stroke(10.0)]);
+        assert_eq!(anchors, vec![100]);
+
+        assert!(history.step(true, &mut strokes, &mut anchors));
+        assert_eq!(strokes, vec![stroke(50.0)]);
+        assert_eq!(anchors, vec![200]);
     }
 
     #[test]

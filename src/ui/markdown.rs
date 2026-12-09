@@ -30,8 +30,6 @@ enum Style {
     TableRow,
     TableBlock,
     CodeBlock,
-    MathBlock,
-    MathInline,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -41,10 +39,8 @@ struct Span {
 }
 
 fn parse(text: &str) -> Vec<Span> {
-    let options = Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_TABLES
-        | Options::ENABLE_MATH;
+    let options =
+        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES;
 
     let mut spans = Vec::new();
 
@@ -73,8 +69,6 @@ fn parse(text: &str) -> Vec<Span> {
             Event::Start(Tag::Table(_)) => Style::TableBlock,
             Event::Start(Tag::Link { .. }) => Style::Link,
             Event::Start(Tag::CodeBlock(_)) => Style::CodeBlock,
-            Event::DisplayMath(_) => Style::MathBlock,
-            Event::InlineMath(_) => Style::MathInline,
 
             _ => continue,
         };
@@ -160,7 +154,7 @@ fn task_prefix_start(text: &str, marker_start: usize) -> usize {
     }
 }
 
-fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 20] {
+fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 18] {
     let tags = [
         gtk::TextTag::builder()
             .name("ink-md-h1")
@@ -250,12 +244,6 @@ fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 20] {
             .pixels_above_lines(2)
             .pixels_below_lines(0)
             .build(),
-        gtk::TextTag::builder()
-            .name("ink-md-math-block")
-            .pixels_above_lines(3)
-            .pixels_below_lines(0)
-            .build(),
-        gtk::TextTag::builder().name("ink-md-math-inline").build(),
     ];
 
     let table = buffer.tag_table();
@@ -374,9 +362,7 @@ fn marker_ranges(style: Style, text: &str) -> Vec<Range<usize>> {
         | Style::TableHeader
         | Style::TableRow
         | Style::TableBlock
-        | Style::CodeBlock
-        | Style::MathBlock
-        | Style::MathInline => return Vec::new(),
+        | Style::CodeBlock => return Vec::new(),
     };
 
     let size = marker.len();
@@ -594,76 +580,10 @@ fn highlight_code_blocks(
     colors.into_values().collect()
 }
 
-fn display_math_formula(raw: &str) -> Option<&str> {
-    let raw = raw.trim_end_matches(['\n', '\r']);
-
-    let body = raw.strip_prefix("$$")?.strip_suffix("$$")?;
-
-    // Only standalone multiline display equations.
-    if !body.starts_with('\n') || !body.ends_with('\n') {
-        return None;
-    }
-
-    let formula = body.trim();
-
-    if formula.is_empty() || formula.len() > 1024 || formula.lines().count() > 20 {
-        return None;
-    }
-
-    Some(formula)
-}
-
-type MathImage = gtk::gdk_pixbuf::Pixbuf;
-
-type MathCache = std::collections::VecDeque<(String, Option<MathImage>)>;
-
-thread_local! {
-    static MATH_CACHE: RefCell<MathCache> =
-        const {
-            RefCell::new(std::collections::VecDeque::new())
-        };
-}
-
-fn math_image(formula: &str) -> Option<MathImage> {
-    MATH_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-
-        if let Some(index) = cache.iter().position(|(source, _)| source == formula) {
-            let item = cache.remove(index)?;
-            let image = item.1.clone();
-
-            cache.push_back(item);
-
-            return image;
-        }
-
-        let image = (|| {
-            let font = latex_rust::MathFont::stix_two_math().ok()?;
-
-            let svg =
-                latex_rust::latex_to_svg(formula, &font, &latex_rust::SvgOptions::new()).ok()?;
-
-            super::formatting::load_math_svg(&svg).ok()
-        })();
-
-        if cache.len() >= 12 {
-            cache.pop_front();
-        }
-
-        cache.push_back((formula.to_owned(), image.clone()));
-
-        image
-    })
-}
-
 fn conceal_ranges(text: &str, spans: &[Span], offsets: &[usize]) -> Vec<Conceal> {
     spans
         .iter()
         .filter_map(|span| {
-            if span.style == Style::MathBlock {
-                return None;
-            }
-
             if span.style == Style::CodeBlock {
                 let content = text.get(span.range.clone())?;
                 let (_, body, closing) = fenced_code(content)?;
@@ -883,338 +803,6 @@ fn current_hidden_ranges(buffer: &gtk::TextBuffer, tag: &gtk::TextTag) -> Vec<Ra
     ranges
 }
 
-fn inline_formula(raw: &str) -> Option<&str> {
-    let formula = raw.strip_prefix('$')?.strip_suffix('$')?;
-
-    if formula.trim().is_empty()
-        || formula.len() > 80
-        || formula.contains(['\n', '\r', '$'])
-        || formula.chars().any(|c| c.is_control())
-    {
-        return None;
-    }
-
-    Some(formula)
-}
-
-const INLINE_MATH_SCALE: f64 = 0.34;
-const DISPLAY_MATH_SCALE: f64 = 0.55;
-
-fn sync_math_tag(buffer: &gtk::TextBuffer, tag: &gtk::TextTag, desired: Vec<Range<i32>>) -> bool {
-    let desired = merge_hidden_ranges(desired);
-
-    let existing = current_hidden_ranges(buffer, tag);
-
-    let remove = subtract_hidden_ranges(&existing, &desired);
-
-    let add = subtract_hidden_ranges(&desired, &existing);
-
-    let changed = !remove.is_empty() || !add.is_empty();
-
-    for range in remove {
-        buffer.remove_tag(
-            tag,
-            &buffer.iter_at_offset(range.start),
-            &buffer.iter_at_offset(range.end),
-        );
-    }
-
-    for range in add {
-        buffer.apply_tag(
-            tag,
-            &buffer.iter_at_offset(range.start),
-            &buffer.iter_at_offset(range.end),
-        );
-    }
-
-    changed
-}
-
-fn sync_math_metric_tags(
-    buffer: &gtk::TextBuffer,
-    prefix: &str,
-    desired: std::collections::BTreeMap<i32, Vec<Range<i32>>>,
-    create: impl Fn(&str, i32) -> gtk::TextTag,
-) -> bool {
-    let table = buffer.tag_table();
-
-    let mut existing = Vec::new();
-
-    table.foreach(|tag| {
-        if let Some(name) = tag.name()
-            && let Some(suffix) = name.strip_prefix(prefix)
-            && let Ok(value) = suffix.parse::<i32>()
-        {
-            existing.push((value, tag.clone()));
-        }
-    });
-
-    let mut changed = false;
-
-    for (value, tag) in existing {
-        if !desired.contains_key(&value) {
-            changed |= sync_math_tag(buffer, &tag, Vec::new());
-
-            table.remove(&tag);
-        }
-    }
-
-    for (value, ranges) in desired {
-        let name = format!("{prefix}{value}");
-
-        let tag = if let Some(tag) = table.lookup(&name) {
-            tag
-        } else {
-            let tag = create(&name, value);
-            table.add(&tag);
-            tag
-        };
-
-        changed |= sync_math_tag(buffer, &tag, ranges);
-    }
-
-    changed
-}
-
-fn inline_math_dimensions(image: &MathImage) -> (f64, f64) {
-    let natural_height = f64::from(image.height().max(1)) * INLINE_MATH_SCALE;
-
-    if natural_height > 19.0 {
-        // Fractions, radicals and taller expressions.
-        (0.65, 36.0)
-    } else {
-        // Ordinary inline symbols and equations.
-        (INLINE_MATH_SCALE, 17.0)
-    }
-}
-
-fn display_math_scale(image: &MathImage) -> f64 {
-    let width = f64::from(image.width().max(1));
-    let height = f64::from(image.height());
-
-    if height / width > 0.65 {
-        // Compact but tall expressions, including matrices.
-        0.78
-    } else {
-        DISPLAY_MATH_SCALE
-    }
-}
-
-fn sync_inline_math(buffer: &gtk::TextBuffer, active: &Range<i32>, typing: bool) -> bool {
-    let table = buffer.tag_table();
-
-    let Some(semantic) = table.lookup("ink-md-math-inline") else {
-        return false;
-    };
-
-    let presentation = if let Some(tag) = table.lookup("ink-md-math-presentation") {
-        tag
-    } else {
-        let tag = gtk::TextTag::builder()
-            .name("ink-md-math-presentation")
-            .foreground_rgba(&gtk::gdk::RGBA::new(0.0, 0.0, 0.0, 0.0001))
-            .allow_breaks(false)
-            .build();
-
-        table.add(&tag);
-        tag
-    };
-
-    let mut desired = Vec::new();
-    let mut tall_lines = Vec::new();
-
-    let mut sizes = std::collections::BTreeMap::<i32, Vec<Range<i32>>>::new();
-
-    let context = pangocairo::FontMap::default().create_context();
-
-    let layout = gtk::pango::Layout::new(&context);
-
-    let mut font = gtk::pango::FontDescription::from_string("Monospace 10");
-
-    font.set_size(10 * gtk::pango::SCALE);
-
-    layout.set_font_description(Some(&font));
-
-    for range in current_hidden_ranges(buffer, &semantic) {
-        if typing && range.start < active.end && range.end > active.start {
-            continue;
-        }
-
-        let raw = buffer.text(
-            &buffer.iter_at_offset(range.start),
-            &buffer.iter_at_offset(range.end),
-            true,
-        );
-
-        let Some(formula) = inline_formula(raw.as_str()) else {
-            continue;
-        };
-
-        let Some(image) = math_image(formula) else {
-            continue;
-        };
-
-        desired.push(range.clone());
-
-        // Preserve the existing safe layout for
-        // complex bidirectional source expressions.
-        if !raw.is_ascii() {
-            continue;
-        }
-
-        layout.set_text(raw.as_str());
-
-        let (natural_width, _) = layout.pixel_size();
-
-        if natural_width <= 0 {
-            continue;
-        }
-
-        let (max_scale, max_height) = inline_math_dimensions(&image);
-
-        let scale = max_scale.min(max_height / f64::from(image.height().max(1)));
-
-        let target_width = f64::from(image.width()) * scale + 4.0;
-
-        if max_height > 17.0 {
-            let mut first = buffer.iter_at_offset(range.start);
-
-            first.set_line_offset(0);
-
-            let mut last = first;
-
-            if !last.forward_line() {
-                last = buffer.end_iter();
-            }
-
-            tall_lines.push(first.offset()..last.offset());
-        }
-
-        let size = (100.0 * target_width / f64::from(natural_width))
-            .round()
-            .clamp(10.0, 120.0) as i32;
-
-        sizes.entry(size).or_default().push(range);
-    }
-
-    let changed = sync_math_tag(buffer, &presentation, desired);
-
-    let metrics_changed =
-        sync_math_metric_tags(buffer, "ink-md-inline-size-", sizes, |name, size| {
-            gtk::TextTag::builder()
-                .name(name)
-                .family("monospace")
-                .size_points(f64::from(size) / 10.0)
-                .scale(1.0)
-                .build()
-        });
-
-    let mut padding = std::collections::BTreeMap::new();
-
-    if !tall_lines.is_empty() {
-        padding.insert(20, tall_lines);
-    }
-
-    let height_changed =
-        sync_math_metric_tags(buffer, "ink-md-inline-height-", padding, |name, pixels| {
-            gtk::TextTag::builder()
-                .name(name)
-                .pixels_above_lines(pixels)
-                .pixels_below_lines(0)
-                .build()
-        });
-
-    changed || metrics_changed || height_changed
-}
-
-fn sync_display_math(buffer: &gtk::TextBuffer, active: &Range<i32>, typing: bool) -> bool {
-    let table = buffer.tag_table();
-
-    let Some(semantic) = table.lookup("ink-md-math-block") else {
-        return false;
-    };
-
-    let presentation = if let Some(tag) = table.lookup("ink-md-display-presentation") {
-        tag
-    } else {
-        let tag = gtk::TextTag::builder()
-            .name("ink-md-display-presentation")
-            .foreground_rgba(&gtk::gdk::RGBA::new(0.0, 0.0, 0.0, 0.0001))
-            .size_points(1.0)
-            .scale(1.0)
-            .pixels_above_lines(0)
-            .pixels_below_lines(0)
-            .build();
-
-        table.add(&tag);
-        tag
-    };
-
-    let mut desired = Vec::new();
-
-    let mut padding = std::collections::BTreeMap::<i32, Vec<Range<i32>>>::new();
-
-    for range in current_hidden_ranges(buffer, &semantic) {
-        if typing && range.start < active.end && range.end > active.start {
-            continue;
-        }
-
-        let first = buffer.iter_at_offset(range.start);
-
-        if !first.starts_line() {
-            continue;
-        }
-
-        let raw = buffer.text(&first, &buffer.iter_at_offset(range.end), true);
-
-        let Some(formula) = display_math_formula(raw.as_str()) else {
-            continue;
-        };
-
-        let Some(image) = math_image(formula) else {
-            continue;
-        };
-
-        let image_height = (f64::from(image.height()) * display_math_scale(&image)).ceil() as i32;
-
-        // Reserve height based on the actual equation,
-        // with a small amount of surrounding whitespace.
-        let target_height = (image_height + 12).clamp(30, 112);
-
-        let extra = target_height.clamp(30, 112);
-
-        let mut next = first;
-
-        if !next.forward_line() {
-            continue;
-        }
-
-        desired.push(range);
-
-        padding
-            .entry(extra)
-            .or_default()
-            .push(first.offset()..next.offset());
-    }
-
-    let changed = sync_math_tag(buffer, &presentation, desired);
-
-    let metrics_changed = sync_math_metric_tags(
-        buffer,
-        "ink-md-display-padding-",
-        padding,
-        |name, pixels| {
-            gtk::TextTag::builder()
-                .name(name)
-                .pixels_above_lines(pixels)
-                .pixels_below_lines(0)
-                .build()
-        },
-    );
-
-    changed || metrics_changed
-}
-
 impl Visibility {
     fn sync_editing_layout(&self, buffer: &gtk::TextBuffer, active: &Range<i32>) -> bool {
         let mut desired = Vec::new();
@@ -1291,13 +879,7 @@ impl Visibility {
         let changed = *self.applied.borrow() != ranges;
 
         if !force && !changed {
-            let inline_changed = sync_inline_math(buffer, &active, self.typing.get());
-
-            let layout_changed = self.sync_editing_layout(buffer, &active);
-
-            let display_changed = sync_display_math(buffer, &active, self.typing.get());
-
-            return inline_changed || layout_changed || display_changed;
+            return self.sync_editing_layout(buffer, &active);
         }
 
         let existing = current_hidden_ranges(buffer, &self.tag);
@@ -1332,11 +914,7 @@ impl Visibility {
 
         let editing_changed = self.sync_editing_layout(buffer, &active);
 
-        let inline_changed = sync_inline_math(buffer, &active, self.typing.get());
-
-        let display_changed = sync_display_math(buffer, &active, self.typing.get());
-
-        changed || modified || editing_changed || inline_changed || display_changed
+        changed || modified || editing_changed
     }
 }
 
@@ -2666,417 +2244,6 @@ fn draw_advanced_blocks(view: &gtk::TextView, canvas: &gtk::DrawingArea, cr: &gt
     let _ = cr.restore();
 }
 
-struct MathTarget {
-    offset: i32,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-    image: MathImage,
-}
-
-fn visible_math_targets(view: &gtk::TextView) -> Vec<MathTarget> {
-    let buffer = view.buffer();
-
-    let Some(tag) = buffer.tag_table().lookup("ink-md-math-block") else {
-        return Vec::new();
-    };
-
-    let Some(hidden) = buffer.tag_table().lookup("ink-md-display-presentation") else {
-        return Vec::new();
-    };
-
-    let visible = view.visible_rect();
-
-    let width = f64::from((visible.width() - view.left_margin() - view.right_margin()).max(1));
-
-    let mut targets = Vec::new();
-
-    for range in current_hidden_ranges(&buffer, &tag) {
-        let first = buffer.iter_at_offset(range.start);
-
-        if !first.has_tag(&hidden) {
-            continue;
-        }
-
-        let last = buffer.iter_at_offset(range.end.saturating_sub(1));
-
-        let (top, _) = view.line_yrange(&first);
-
-        let (bottom, last_height) = view.line_yrange(&last);
-
-        if bottom + last_height < visible.y() || top > visible.y() + visible.height() {
-            continue;
-        }
-
-        let raw = buffer.text(&first, &buffer.iter_at_offset(range.end), true);
-
-        let Some(formula) = display_math_formula(raw.as_str()) else {
-            continue;
-        };
-
-        let Some(image) = math_image(formula) else {
-            continue;
-        };
-
-        let height = f64::from(bottom + last_height - top);
-
-        if height <= 0.0 {
-            continue;
-        }
-
-        let (x, y) =
-            view.buffer_to_window_coords(gtk::TextWindowType::Widget, view.left_margin(), top);
-
-        targets.push(MathTarget {
-            offset: range.start,
-            x: f64::from(x),
-            y: f64::from(y),
-            width,
-            height,
-            image,
-        });
-    }
-
-    targets
-}
-
-fn draw_inline_math(view: &gtk::TextView, canvas: &gtk::DrawingArea, cr: &gtk::cairo::Context) {
-    let buffer = view.buffer();
-
-    let Some(tag) = buffer.tag_table().lookup("ink-md-math-presentation") else {
-        return;
-    };
-
-    let Some(origin) = view.compute_point(canvas, &gtk::graphene::Point::new(0.0, 0.0)) else {
-        return;
-    };
-
-    if cr.save().is_err() {
-        return;
-    }
-
-    cr.translate(f64::from(origin.x()), f64::from(origin.y()));
-
-    let visible = view.visible_rect();
-    let color = view.color();
-
-    let (left, top) =
-        view.buffer_to_window_coords(gtk::TextWindowType::Widget, visible.x(), visible.y());
-
-    cr.rectangle(
-        f64::from(left),
-        f64::from(top),
-        f64::from(visible.width()),
-        f64::from(visible.height()),
-    );
-
-    cr.clip();
-
-    for range in current_hidden_ranges(&buffer, &tag) {
-        let first = buffer.iter_at_offset(range.start);
-
-        let (line_y, line_height) = view.line_yrange(&first);
-
-        if line_y + line_height < visible.y() || line_y > visible.y() + visible.height() {
-            continue;
-        }
-
-        let raw = buffer.text(&first, &buffer.iter_at_offset(range.end), true);
-
-        let mut rows: Vec<(i32, i32, i32, i32, String)> = Vec::new();
-
-        // Measure the real source character rectangles.
-        for offset in range.clone() {
-            let iter = buffer.iter_at_offset(offset);
-            let rect = view.iter_location(&iter);
-
-            let x1 = rect.x().min(rect.x() + rect.width());
-
-            let x2 = rect.x().max(rect.x() + rect.width());
-
-            let y = rect.y();
-            let height = rect.height();
-
-            if let Some(row) = rows.last_mut()
-                && (row.0 - y).abs() <= 2
-            {
-                row.1 = row.1.min(x1);
-                row.2 = row.2.max(x2);
-                row.3 = row.3.max(height);
-                row.4.push(iter.char());
-            } else {
-                rows.push((y, x1, x2, height, iter.char().into()));
-            }
-        }
-
-        // If GTK wraps the expression, paint its
-        // original source rather than lose content.
-        let image = if rows.len() == 1 {
-            inline_formula(raw.as_str()).and_then(math_image)
-        } else {
-            None
-        };
-
-        if let Some(image) = image {
-            let (y, left, right, height, _) = &rows[0];
-
-            let available_width = f64::from(right - left);
-
-            let (max_scale, max_height) = inline_math_dimensions(&image);
-
-            let available_height = max_height;
-
-            let w = f64::from(image.width());
-            let h = f64::from(image.height());
-
-            if available_width > 0.0 && w > 0.0 && h > 0.0 {
-                let scale = (available_width / w)
-                    .min(available_height / h)
-                    .min(max_scale);
-
-                let (x, y) = view.buffer_to_window_coords(gtk::TextWindowType::Widget, *left, *y);
-
-                let x = f64::from(x) + (available_width - w * scale) / 2.0;
-
-                let mut center = f64::from(y) + f64::from(*height) / 2.0;
-
-                if max_height > 17.0 {
-                    let (line_y, line_height) = view.line_yrange(&first);
-
-                    let (_, line_top) =
-                        view.buffer_to_window_coords(gtk::TextWindowType::Widget, 0, line_y);
-
-                    if line_height <= 55 {
-                        center = f64::from(line_top) + f64::from(line_height) / 2.0;
-                    }
-                }
-
-                let y = center - h * scale / 2.0;
-
-                if cr.save().is_ok() {
-                    cr.translate(x, y);
-                    cr.scale(scale, scale);
-
-                    cr.push_group();
-
-                    gtk::gdk::prelude::GdkCairoContextExt::set_source_pixbuf(cr, &image, 0.0, 0.0);
-
-                    let _ = cr.paint();
-
-                    if let Ok(mask) = cr.pop_group() {
-                        cr.set_source_rgba(
-                            f64::from(color.red()),
-                            f64::from(color.green()),
-                            f64::from(color.blue()),
-                            f64::from(color.alpha()),
-                        );
-
-                        let _ = cr.mask(&mask);
-                    }
-
-                    let _ = cr.restore();
-
-                    continue;
-                }
-            }
-        }
-
-        // Readable fallback for wrapped or invalid
-        // expressions, without modifying the buffer.
-        for (y, left, _, height, source) in rows {
-            let layout = view.create_pango_layout(Some(&source));
-
-            let (_, text_height) = layout.pixel_size();
-
-            let (x, y) = view.buffer_to_window_coords(gtk::TextWindowType::Widget, left, y);
-
-            cr.set_source_rgb(
-                f64::from(color.red()),
-                f64::from(color.green()),
-                f64::from(color.blue()),
-            );
-
-            cr.move_to(
-                f64::from(x),
-                f64::from(y) + f64::from(height - text_height) / 2.0,
-            );
-
-            pangocairo::functions::show_layout(cr, &layout);
-        }
-    }
-
-    let _ = cr.restore();
-}
-
-fn draw_math_blocks(view: &gtk::TextView, canvas: &gtk::DrawingArea, cr: &gtk::cairo::Context) {
-    let targets = visible_math_targets(view);
-
-    if targets.is_empty() {
-        return;
-    }
-
-    let Some(origin) = view.compute_point(canvas, &gtk::graphene::Point::new(0.0, 0.0)) else {
-        return;
-    };
-
-    if cr.save().is_err() {
-        return;
-    }
-
-    cr.translate(f64::from(origin.x()), f64::from(origin.y()));
-
-    let visible = view.visible_rect();
-
-    let (left, top) =
-        view.buffer_to_window_coords(gtk::TextWindowType::Widget, visible.x(), visible.y());
-
-    cr.rectangle(
-        f64::from(left),
-        f64::from(top),
-        f64::from(visible.width()),
-        f64::from(visible.height()),
-    );
-
-    cr.clip();
-
-    let color = view.color();
-
-    for item in targets {
-        let w = f64::from(item.image.width());
-        let h = f64::from(item.image.height());
-
-        if w <= 0.0 || h <= 0.0 {
-            continue;
-        }
-
-        let available_width = (item.width - 24.0).max(1.0);
-
-        let available_height = (item.height - 10.0).clamp(1.0, 96.0);
-
-        let scale = (available_width / w)
-            .min(available_height / h)
-            .min(display_math_scale(&item.image));
-
-        let x = item.x + (item.width - w * scale) / 2.0;
-
-        let y = item.y + (item.height - h * scale) / 2.0;
-
-        if cr.save().is_err() {
-            continue;
-        }
-
-        cr.translate(x, y);
-        cr.scale(scale, scale);
-
-        // Use the rendered glyphs as an alpha mask.
-        // This follows the current light/dark theme.
-
-        cr.push_group();
-
-        gtk::gdk::prelude::GdkCairoContextExt::set_source_pixbuf(cr, &item.image, 0.0, 0.0);
-
-        let _ = cr.paint();
-
-        if let Ok(mask) = cr.pop_group() {
-            cr.set_source_rgba(
-                f64::from(color.red()),
-                f64::from(color.green()),
-                f64::from(color.blue()),
-                f64::from(color.alpha()),
-            );
-
-            let _ = cr.mask(&mask);
-        }
-
-        let _ = cr.restore();
-    }
-
-    let _ = cr.restore();
-}
-
-fn math_hit(view: &gtk::TextView, x: f64, y: f64) -> Option<i32> {
-    if !view.is_editable() {
-        return None;
-    }
-
-    visible_math_targets(view)
-        .into_iter()
-        .find(|item| {
-            x >= item.x && x <= item.x + item.width && y >= item.y && y <= item.y + item.height
-        })
-        .map(|item| item.offset)
-}
-
-fn install_math_interaction(view: &gtk::TextView) {
-    let click = gtk::GestureClick::new();
-
-    click.set_button(1);
-
-    click.set_propagation_phase(gtk::PropagationPhase::Capture);
-
-    let pressed = Rc::new(Cell::new(None));
-
-    {
-        let weak = view.downgrade();
-        let pressed = Rc::clone(&pressed);
-
-        click.connect_pressed(move |gesture, _, x, y| {
-            pressed.set(None);
-
-            let Some(view) = weak.upgrade() else {
-                return;
-            };
-
-            if let Some(offset) = math_hit(&view, x, y) {
-                pressed.set(Some((offset, x, y)));
-
-                gesture.set_state(gtk::EventSequenceState::Claimed);
-            }
-        });
-    }
-
-    {
-        let pressed = Rc::clone(&pressed);
-
-        click.connect_stopped(move |_| {
-            pressed.set(None);
-        });
-    }
-
-    {
-        let weak = view.downgrade();
-
-        click.connect_released(move |_, _, x, y| {
-            let Some((offset, start_x, start_y)) = pressed.take() else {
-                return;
-            };
-
-            if (x - start_x).hypot(y - start_y) > 12.0 {
-                return;
-            }
-
-            let Some(view) = weak.upgrade() else {
-                return;
-            };
-
-            if math_hit(&view, x, y) != Some(offset) {
-                return;
-            }
-
-            let buffer = view.buffer();
-
-            if offset < buffer.char_count() {
-                buffer.place_cursor(&buffer.iter_at_offset(offset));
-
-                view.grab_focus();
-            }
-        });
-    }
-
-    view.add_controller(click);
-}
-
 pub(crate) fn draw_task_checkboxes(
     view: &gtk::TextView,
     canvas: &gtk::DrawingArea,
@@ -3084,8 +2251,6 @@ pub(crate) fn draw_task_checkboxes(
 ) {
     draw_horizontal_rules(view, canvas, cr);
     draw_advanced_blocks(view, canvas, cr);
-    draw_math_blocks(view, canvas, cr);
-    draw_inline_math(view, canvas, cr);
     draw_graphical_tables(view, canvas, cr);
     draw_link_pencils(view, canvas, cr);
 
@@ -3294,7 +2459,6 @@ pub(crate) fn install(
     install_link_interaction(view);
     install_table_interaction(view);
     install_code_copy(view);
-    install_math_interaction(view);
 
     let hidden = gtk::TextTag::builder()
         .name("ink-md-hidden")
@@ -4031,74 +3195,6 @@ mod tests {
     #[test]
     fn incomplete_code_fences_remain_raw() {
         assert!(fenced_code("```python\nprint(42)").is_none());
-    }
-
-    #[test]
-    fn recognizes_display_mathematics() {
-        let spans = parse("$$\nF = ma\n$$");
-
-        assert!(spans.iter().any(|span| span.style == Style::MathBlock));
-    }
-
-    #[test]
-    fn extracts_standalone_equations() {
-        assert_eq!(display_math_formula("$$\nF = ma\n$$"), Some("F = ma"),);
-
-        assert!(display_math_formula("$F = ma$").is_none());
-    }
-
-    #[test]
-    fn mathematics_inside_code_stays_code() {
-        let spans = parse("```\n$$\nF=ma\n$$\n```");
-
-        assert!(spans.iter().all(|span| span.style != Style::MathBlock));
-    }
-
-    #[test]
-    fn recognizes_inline_math() {
-        let spans = parse("Angular frequency: $\\omega = 2\\pi f$.");
-
-        assert_eq!(
-            spans
-                .iter()
-                .filter(|span| { span.style == Style::MathInline })
-                .count(),
-            1,
-        );
-    }
-
-    #[test]
-    fn inline_math_inside_code_stays_code() {
-        let spans = parse("`$F=ma$`");
-
-        assert!(spans.iter().all(|span| { span.style != Style::MathInline }));
-    }
-
-    #[test]
-    fn recognizes_multiple_inline_equations() {
-        let spans = parse("Force $F$ and mass $m$.");
-
-        assert_eq!(
-            spans
-                .iter()
-                .filter(|span| { span.style == Style::MathInline })
-                .count(),
-            2,
-        );
-    }
-
-    #[test]
-    fn inline_formula_extracts_source() {
-        assert_eq!(inline_formula("$F=ma$"), Some("F=ma"),);
-
-        assert_eq!(inline_formula("$\\omega=2\\pi f$"), Some("\\omega=2\\pi f"),);
-    }
-
-    #[test]
-    fn inline_formula_rejects_invalid_delimiters() {
-        for source in ["", "$$", "$F", "$F\nma$", "$$F=ma$$"] {
-            assert!(inline_formula(source).is_none());
-        }
     }
 
     #[test]

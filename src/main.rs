@@ -1215,6 +1215,27 @@ fn build_ui(app: &gtk::Application) {
 
     let eraser_button = ui::tool_button("Eraser", ui::ToolIcon::Eraser, &type_button);
 
+    let select_button = ui::tool_button("Select", ui::ToolIcon::Focus, &type_button);
+
+    select_button.set_tooltip_text(Some("Circle handwriting to select it, then drag to move"));
+
+    let selection_menu = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+
+    selection_menu.set_halign(gtk::Align::Center);
+    selection_menu.set_visible(false);
+
+    let selection_choices = selection_menu.clone();
+
+    {
+        let menu = selection_menu.downgrade();
+
+        select_button.connect_toggled(move |button| {
+            if let Some(menu) = menu.upgrade() {
+                menu.set_visible(button.is_active());
+            }
+        });
+    }
+
     let save_status = gtk::Label::new(Some("Saved"));
 
     let save_indicator = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -1249,6 +1270,8 @@ fn build_ui(app: &gtk::Application) {
             pen_button.upcast_ref(),
             highlighter_button.upcast_ref(),
             eraser_button.upcast_ref(),
+            select_button.upcast_ref(),
+            selection_menu.upcast_ref(),
             undo_ink_button.upcast_ref(),
             redo_ink_button.upcast_ref(),
             pen_color.upcast_ref(),
@@ -1284,10 +1307,54 @@ fn build_ui(app: &gtk::Application) {
         recovered_from: RefCell::new(None),
     });
 
+    for (label, icon, action) in [
+        (
+            "Enlarge selection",
+            "zoom-in-symbolic",
+            ink::SelectionAction::Grow,
+        ),
+        (
+            "Shrink selection",
+            "zoom-out-symbolic",
+            ink::SelectionAction::Shrink,
+        ),
+        (
+            "Duplicate selection",
+            "edit-copy-symbolic",
+            ink::SelectionAction::Duplicate,
+        ),
+        (
+            "Delete selection",
+            "edit-delete-symbolic",
+            ink::SelectionAction::Delete,
+        ),
+    ] {
+        let button = gtk::Button::new();
+
+        button.set_icon_name(icon);
+        button.set_tooltip_text(Some(label));
+        button.set_size_request(44, 44);
+        button.set_focus_on_click(false);
+        button.add_css_class("flat");
+
+        button.update_property(&[gtk::accessible::Property::Label(label)]);
+
+        let weak = Rc::downgrade(&editor);
+
+        button.connect_clicked(move |_| {
+            if let Some(editor) = weak.upgrade() {
+                editor.ink.selection_action(action);
+            }
+        });
+
+        selection_choices.append(&button);
+    }
+
     for (button, tool) in [
         (&pen_button, ink::PenTool::Pen),
         (&highlighter_button, ink::PenTool::Highlighter),
         (&eraser_button, ink::PenTool::Eraser),
+        (&select_button, ink::PenTool::Select),
     ] {
         let weak = Rc::downgrade(&editor);
 

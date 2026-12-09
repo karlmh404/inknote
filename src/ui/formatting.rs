@@ -175,74 +175,29 @@ pub(crate) fn install(workspace: &gtk::Box, view: &gtk::TextView, type_button: &
 
     toolbar.insert(&headings, 2);
 
-    let advanced = gtk::MenuButton::new();
+    let code_block = gtk::Button::new();
 
-    advanced.set_label("⋯");
-    advanced.set_size_request(44, 44);
-    advanced.set_focus_on_click(false);
-    advanced.set_tooltip_text(Some("Advanced formatting"));
+    code_block.set_icon_name("text-x-script-symbolic");
+    code_block.set_size_request(44, 44);
+    code_block.set_focus_on_click(false);
+    code_block.set_tooltip_text(Some("Insert code block"));
+    code_block.add_css_class("ink-format");
 
-    advanced.add_css_class("ink-format");
+    code_block.update_property(&[gtk::accessible::Property::Label("Insert code block")]);
 
-    let popup = gtk::Popover::new();
+    let weak_view = view.downgrade();
 
-    let choices = gtk::Box::new(gtk::Orientation::Vertical, 4);
-
-    choices.set_margin_top(6);
-    choices.set_margin_bottom(6);
-    choices.set_margin_start(6);
-    choices.set_margin_end(6);
-
-    for (label, action) in [
-        ("Insert code block", 0),
-        ("Copy code block", 1),
-        ("Inline equation", 2),
-        ("Display equation", 3),
-        ("Preview equation", 4),
-    ] {
-        let button = gtk::Button::with_label(label);
-
-        button.set_size_request(180, 44);
-        button.set_focus_on_click(false);
-        button.add_css_class("flat");
-
-        let weak_view = view.downgrade();
-        let weak_popup = popup.downgrade();
-
-        button.connect_clicked(move |_| {
-            if let Some(popup) = weak_popup.upgrade() {
-                popup.popdown();
-            }
-
-            let Some(view) = weak_view.upgrade() else {
-                return;
-            };
-
-            if !view.is_editable() {
-                return;
-            }
-
-            let buffer = view.buffer();
-
-            match action {
-                0 => insert_advanced_block(&buffer, "```\n", "\n```"),
-                1 => copy_code_at_cursor(&view),
-                2 => wrap_selection(&buffer, "$"),
-                3 => insert_advanced_block(&buffer, "$$\n", "\n$$"),
-                4 => preview_equation(&view),
-                _ => {}
-            }
+    code_block.connect_clicked(move |_| {
+        if let Some(view) = weak_view.upgrade()
+            && view.is_editable()
+        {
+            insert_advanced_block(&view.buffer(), "```\n", "\n```");
 
             view.grab_focus();
-        });
+        }
+    });
 
-        choices.append(&button);
-    }
-
-    popup.set_child(Some(&choices));
-    advanced.set_popover(Some(&popup));
-
-    toolbar.insert(&advanced, -1);
+    toolbar.insert(&code_block, -1);
 
     toolbar.set_visible(type_button.is_active());
 
@@ -1116,270 +1071,6 @@ fn insert_advanced_block(buffer: &gtk::TextBuffer, opening: &str, closing: &str)
     buffer.end_user_action();
 }
 
-fn equation_at_offset(text: &str, position: usize) -> Option<String> {
-    use pulldown_cmark::{Event, Options, Parser};
-
-    Parser::new_ext(
-        text,
-        Options::ENABLE_MATH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS,
-    )
-    .into_offset_iter()
-    .find_map(|(event, range)| {
-        if !range.contains(&position) {
-            return None;
-        }
-
-        match event {
-            Event::InlineMath(formula) | Event::DisplayMath(formula) => Some(formula.into_string()),
-            _ => None,
-        }
-    })
-}
-
-pub(super) fn load_math_svg(svg: &str) -> Result<gtk::gdk_pixbuf::Pixbuf, gtk::glib::Error> {
-    use gtk::gdk_pixbuf::prelude::PixbufLoaderExt;
-
-    let loader = gtk::gdk_pixbuf::PixbufLoader::with_type("svg")?;
-
-    loader.connect_size_prepared(|loader, width, height| {
-        if width <= 0 || height <= 0 {
-            return;
-        }
-
-        let scale = 3.0_f64
-            .min(1600.0 / f64::from(width))
-            .min(480.0 / f64::from(height));
-
-        loader.set_size(
-            (f64::from(width) * scale).round().max(1.0) as i32,
-            (f64::from(height) * scale).round().max(1.0) as i32,
-        );
-    });
-
-    loader.write(svg.as_bytes())?;
-    loader.close()?;
-
-    loader.pixbuf().ok_or_else(|| {
-        gtk::glib::Error::new(
-            gtk::gio::IOErrorEnum::Failed,
-            "No rendered image was produced",
-        )
-    })
-}
-
-fn preview_equation(view: &gtk::TextView) {
-    let buffer = view.buffer();
-
-    let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
-
-    if text.len() > 256 * 1024 {
-        link_message(
-            view,
-            "Document too large",
-            "Select an equation in a smaller document.",
-        );
-        return;
-    }
-
-    let cursor = buffer.iter_at_offset(buffer.cursor_position());
-
-    let before = buffer.text(&buffer.start_iter(), &cursor, true);
-
-    let formula = if let Some((start, end)) = buffer.selection_bounds() {
-        let selection = buffer.text(&start, &end, true);
-
-        Some(selection.trim().trim_matches('$').trim().to_owned())
-    } else {
-        equation_at_offset(text.as_str(), before.len())
-    };
-
-    let Some(formula) = formula else {
-        link_message(
-            view,
-            "No equation selected",
-            "Place the cursor inside $...$ or $$...$$.",
-        );
-        return;
-    };
-
-    if formula.is_empty() || formula.len() > 1024 {
-        link_message(
-            view,
-            "Unsupported equation",
-            "Use a nonempty expression under 1024 bytes.",
-        );
-        return;
-    }
-
-    let font = match latex_rust::MathFont::stix_two_math() {
-        Ok(font) => font,
-        Err(error) => {
-            link_message(view, "Cannot load mathematical font", &format!("{error:?}"));
-            return;
-        }
-    };
-
-    let svg = match latex_rust::latex_to_svg(&formula, &font, &latex_rust::SvgOptions::new()) {
-        Ok(svg) => svg,
-        Err(error) => {
-            link_message(view, "Cannot render equation", &format!("{error:?}"));
-            return;
-        }
-    };
-
-    let pixbuf = load_math_svg(&svg);
-
-    let pixbuf = match pixbuf {
-        Ok(image) => image,
-        Err(error) => {
-            link_message(view, "Cannot display equation", &error.to_string());
-            return;
-        }
-    };
-
-    let window = gtk::Window::builder()
-        .title("Equation preview")
-        .modal(true)
-        .destroy_with_parent(true)
-        .default_width(620)
-        .default_height(340)
-        .build();
-
-    if let Some(parent) = view
-        .root()
-        .and_then(|root| root.downcast::<gtk::Window>().ok())
-    {
-        window.set_transient_for(Some(&parent));
-    }
-
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
-
-    content.set_margin_top(16);
-    content.set_margin_bottom(16);
-    content.set_margin_start(16);
-    content.set_margin_end(16);
-
-    let preview = gtk::DrawingArea::new();
-
-    preview.set_content_height(180);
-    preview.set_hexpand(true);
-    preview.set_vexpand(true);
-
-    preview.set_draw_func(move |_, cr, width, height| {
-        // White preview surface keeps black mathematical
-        // glyphs readable in both application themes.
-
-        cr.set_source_rgb(1.0, 1.0, 1.0);
-        let _ = cr.paint();
-
-        let w = f64::from(pixbuf.width());
-        let h = f64::from(pixbuf.height());
-
-        if w <= 0.0 || h <= 0.0 {
-            return;
-        }
-
-        let scale = ((f64::from(width) - 24.0) / w)
-            .min((f64::from(height) - 24.0) / h)
-            .clamp(0.01, 4.0);
-
-        cr.translate(
-            (f64::from(width) - w * scale) / 2.0,
-            (f64::from(height) - h * scale) / 2.0,
-        );
-
-        cr.scale(scale, scale);
-
-        gtk::gdk::prelude::GdkCairoContextExt::set_source_pixbuf(cr, &pixbuf, 0.0, 0.0);
-
-        let _ = cr.paint();
-    });
-
-    content.append(&preview);
-
-    let source = gtk::Label::new(Some(&formula));
-
-    source.set_wrap(true);
-    source.set_selectable(true);
-    content.append(&source);
-
-    let close = gtk::Button::with_label("Done");
-    close.set_size_request(-1, 44);
-    close.add_css_class("suggested-action");
-
-    let weak = window.downgrade();
-
-    close.connect_clicked(move |_| {
-        if let Some(window) = weak.upgrade() {
-            window.close();
-        }
-    });
-
-    content.append(&close);
-
-    window.set_child(Some(&content));
-    window.present();
-}
-
-fn code_at_offset(text: &str, position: usize) -> Option<String> {
-    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-
-    let mut inside = false;
-    let mut result = String::new();
-
-    for (event, range) in
-        Parser::new_ext(text, Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS).into_offset_iter()
-    {
-        match event {
-            Event::Start(Tag::CodeBlock(_)) if range.contains(&position) => {
-                inside = true;
-            }
-
-            Event::Text(content) if inside => {
-                result.push_str(&content);
-            }
-
-            Event::End(TagEnd::CodeBlock) if inside => {
-                return Some(result);
-            }
-
-            _ => {}
-        }
-    }
-
-    None
-}
-
-fn copy_code_at_cursor(view: &gtk::TextView) {
-    let buffer = view.buffer();
-
-    if buffer.char_count() > 262_144 {
-        return;
-    }
-
-    let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
-
-    if text.len() > 256 * 1024 {
-        return;
-    }
-
-    let before = buffer.text(
-        &buffer.start_iter(),
-        &buffer.iter_at_offset(buffer.cursor_position()),
-        true,
-    );
-
-    if let Some(code) = code_at_offset(text.as_str(), before.len()) {
-        view.clipboard().set_text(&code);
-    } else {
-        link_message(
-            view,
-            "No code block selected",
-            "Place the cursor inside a code block first.",
-        );
-    }
-}
-
 fn wrap_selection(buffer: &gtk::TextBuffer, marker: &str) {
     let length = marker.chars().count() as i32;
 
@@ -1659,18 +1350,6 @@ mod tests {
         let range = table_at_character(text, position).unwrap();
 
         assert_eq!(range.start, "Révision\n\n".chars().count() as i32,);
-    }
-
-    #[test]
-    fn copies_code_without_fences() {
-        let text = "```python\nprint(42)\n```\n";
-
-        assert_eq!(code_at_offset(text, 12), Some("print(42)\n".into()));
-    }
-
-    #[test]
-    fn ignores_non_code_text_when_copying() {
-        assert_eq!(code_at_offset("Ordinary paragraph", 4), None);
     }
 
     #[test]

@@ -34,6 +34,8 @@ pub(crate) enum PenTool {
     Highlighter,
     #[serde(skip)]
     Eraser,
+    #[serde(skip)]
+    Select,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +52,7 @@ impl PenStyle {
             PenTool::Pen => 1.0,
             PenTool::Highlighter => 0.30,
             PenTool::Eraser => 0.35,
+            PenTool::Select => 0.85,
         }
     }
 
@@ -60,6 +63,7 @@ impl PenStyle {
             PenTool::Pen => width,
             PenTool::Highlighter => width * 3.0,
             PenTool::Eraser => 18.0,
+            PenTool::Select => 2.0,
         }
     }
 }
@@ -109,7 +113,7 @@ impl From<Vec<Point>> for Stroke {
 
 impl Stroke {
     pub(super) fn is_valid(&self) -> bool {
-        self.style.tool != PenTool::Eraser
+        matches!(self.style.tool, PenTool::Pen | PenTool::Highlighter)
             && !self.points.is_empty()
             && (1..=12).contains(&self.style.width)
             && self

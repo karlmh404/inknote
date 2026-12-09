@@ -82,6 +82,14 @@ impl Anchors {
         }
     }
 
+    pub(super) fn fresh(&self, stroke: &Stroke) -> Option<Anchor> {
+        let view = self.view.upgrade()?;
+        let mut temporary = Self::new(&view, &self.adjustment);
+
+        temporary.sync(std::slice::from_ref(stroke));
+        temporary.marks.pop()
+    }
+
     pub(super) fn offsets(&self) -> Vec<f64> {
         let Some(view) = self.view.upgrade() else {
             return Vec::new();
