@@ -28,6 +28,7 @@ enum Style {
     Link,
     TableHeader,
     TableRow,
+    TableBlock,
     CodeBlock,
 }
 
@@ -65,6 +66,7 @@ fn parse(text: &str) -> Vec<Span> {
             Event::Rule => Style::Rule,
             Event::Start(Tag::TableHead) => Style::TableHeader,
             Event::Start(Tag::TableRow) => Style::TableRow,
+            Event::Start(Tag::Table(_)) => Style::TableBlock,
             Event::Start(Tag::Link { .. }) => Style::Link,
             Event::Start(Tag::CodeBlock(_)) => Style::CodeBlock,
 
@@ -152,7 +154,7 @@ fn task_prefix_start(text: &str, marker_start: usize) -> usize {
     }
 }
 
-fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 16] {
+fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 17] {
     let tags = [
         gtk::TextTag::builder()
             .name("ink-md-h1")
@@ -219,15 +221,20 @@ fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 16] {
         gtk::TextTag::builder()
             .name("ink-md-table-header")
             .family("monospace")
-            .weight(700)
-            .paragraph_background_rgba(&gtk::gdk::RGBA::new(0.25, 0.50, 0.45, 0.12))
+            .weight(400)
             .pixels_above_lines(6)
             .pixels_below_lines(0)
             .build(),
         gtk::TextTag::builder()
             .name("ink-md-table-row")
             .family("monospace")
-            .paragraph_background_rgba(&gtk::gdk::RGBA::new(0.45, 0.45, 0.45, 0.035))
+            .weight(400)
+            .pixels_above_lines(6)
+            .pixels_below_lines(0)
+            .build(),
+        gtk::TextTag::builder()
+            .name("ink-md-table-block")
+            .family("monospace")
             .pixels_above_lines(6)
             .pixels_below_lines(0)
             .build(),
@@ -345,7 +352,11 @@ fn marker_ranges(style: Style, text: &str) -> Vec<Range<usize>> {
         Style::Rule => {
             return std::iter::once(0..text.len()).collect();
         }
-        Style::Task | Style::TableHeader | Style::TableRow | Style::CodeBlock => return Vec::new(),
+        Style::Task
+        | Style::TableHeader
+        | Style::TableRow
+        | Style::TableBlock
+        | Style::CodeBlock => return Vec::new(),
     };
 
     let size = marker.len();
@@ -357,6 +368,56 @@ fn marker_ranges(style: Style, text: &str) -> Vec<Range<usize>> {
     vec![0..size, text.len() - size..text.len()]
 }
 
+fn simple_table(text: &str) -> Option<Vec<Vec<String>>> {
+    let mut rows = Vec::new();
+
+    for line in text.lines() {
+        let line = line.trim();
+
+        let inner = line.strip_prefix('|')?.strip_suffix('|')?;
+
+        let cells: Vec<String> = inner
+            .split('|')
+            .map(|cell| cell.trim().to_owned())
+            .collect();
+
+        if cells.is_empty() || cells.len() > 8 {
+            return None;
+        }
+
+        if cells.iter().any(|cell| {
+            cell.len() > 120
+                || !cell.is_ascii()
+                || cell.chars().any(|c| c.is_control())
+                || cell.contains(['\\', '`', '[', ']', '*', '_', '~', '<', '>', '&'])
+        }) {
+            return None;
+        }
+
+        rows.push(cells);
+    }
+
+    if rows.len() < 2 || rows.len() > 51 {
+        return None;
+    }
+
+    let columns = rows[0].len();
+
+    if rows.iter().any(|row| row.len() != columns) {
+        return None;
+    }
+
+    if !rows[1].iter().all(|cell| {
+        let marker = cell.trim_matches(':');
+
+        !marker.is_empty() && marker.bytes().all(|b| b == b'-')
+    }) {
+        return None;
+    }
+
+    Some(rows)
+}
+
 struct Conceal {
     owner: Range<i32>,
     markers: Vec<Range<i32>>,
@@ -366,6 +427,38 @@ fn conceal_ranges(text: &str, spans: &[Span], offsets: &[usize]) -> Vec<Conceal>
     spans
         .iter()
         .filter_map(|span| {
+            if span.style == Style::TableBlock {
+                let content = text.get(span.range.clone())?;
+
+                // Only render standalone tables.
+                if span.range.start > 0 && text.as_bytes()[span.range.start - 1] != b'\n' {
+                    return None;
+                }
+
+                simple_table(content)?;
+
+                let mut position = span.range.start;
+                let mut markers = Vec::new();
+
+                for line in content.split_inclusive('\n') {
+                    let body = line.trim_end_matches(['\n', '\r']);
+
+                    if !body.is_empty() {
+                        markers.push(character_range(
+                            offsets,
+                            &(position..position + body.len()),
+                        )?);
+                    }
+
+                    position += line.len();
+                }
+
+                return Some(Conceal {
+                    owner: character_range(offsets, &span.range)?,
+                    markers,
+                });
+            }
+
             if span.style == Style::Task {
                 let prefix = task_prefix_start(text, span.range.start);
 
@@ -1261,12 +1354,224 @@ fn install_link_interaction(view: &gtk::TextView) {
     view.add_controller(click);
 }
 
+fn draw_graphical_tables(
+    view: &gtk::TextView,
+    canvas: &gtk::DrawingArea,
+    cr: &gtk::cairo::Context,
+) {
+    let buffer = view.buffer();
+
+    let Some(tag) = buffer.tag_table().lookup("ink-md-table-block") else {
+        return;
+    };
+
+    let Some(hidden) = buffer.tag_table().lookup("ink-md-hidden") else {
+        return;
+    };
+
+    let Some(origin) = view.compute_point(canvas, &gtk::graphene::Point::new(0.0, 0.0)) else {
+        return;
+    };
+
+    if cr.save().is_err() {
+        return;
+    }
+
+    cr.translate(f64::from(origin.x()), f64::from(origin.y()));
+
+    let visible = view.visible_rect();
+    let color = view.color();
+
+    let rgb = (
+        f64::from(color.red()),
+        f64::from(color.green()),
+        f64::from(color.blue()),
+    );
+
+    let (left, top) =
+        view.buffer_to_window_coords(gtk::TextWindowType::Widget, visible.x(), visible.y());
+
+    cr.rectangle(
+        f64::from(left),
+        f64::from(top),
+        f64::from(visible.width()),
+        f64::from(visible.height()),
+    );
+
+    cr.clip();
+    cr.set_font_size(14.0);
+
+    for range in current_hidden_ranges(&buffer, &tag) {
+        let first = buffer.iter_at_offset(range.start);
+        let last = buffer.iter_at_offset(range.end);
+
+        if !first.has_tag(&hidden) {
+            continue;
+        }
+
+        let (table_y, _) = view.line_yrange(&first);
+        let (last_y, last_height) = view.line_yrange(&last);
+
+        if last_y + last_height < visible.y() || table_y > visible.y() + visible.height() {
+            continue;
+        }
+
+        let raw = buffer.text(&first, &last, true);
+
+        let Some(rows) = simple_table(raw.as_str()) else {
+            continue;
+        };
+
+        // Ensure every row is actually concealed.
+        let mut geometry = Vec::new();
+
+        for index in 0..rows.len() {
+            let Some(iter) = buffer.iter_at_line(first.line() + index as i32) else {
+                break;
+            };
+
+            if !iter.has_tag(&hidden) {
+                break;
+            }
+
+            geometry.push(view.line_yrange(&iter));
+        }
+
+        if geometry.len() != rows.len() {
+            continue;
+        }
+
+        let columns = rows[0].len();
+        let mut widths = vec![64.0_f64; columns];
+
+        // Automatically calculate column widths.
+        for (index, row) in rows.iter().enumerate() {
+            if index == 1 {
+                continue;
+            }
+
+            cr.select_font_face(
+                "Sans",
+                gtk::cairo::FontSlant::Normal,
+                if index == 0 {
+                    gtk::cairo::FontWeight::Bold
+                } else {
+                    gtk::cairo::FontWeight::Normal
+                },
+            );
+
+            for (column, cell) in row.iter().enumerate() {
+                if let Ok(extents) = cr.text_extents(cell) {
+                    widths[column] = widths[column].max(extents.x_advance() + 24.0);
+                }
+            }
+        }
+
+        let available =
+            f64::from((visible.width() - view.left_margin() - view.right_margin()).max(1));
+
+        let total: f64 = widths.iter().sum();
+
+        if total > available {
+            for width in &mut widths {
+                *width *= available / total;
+            }
+        }
+
+        let (x, _) =
+            view.buffer_to_window_coords(gtk::TextWindowType::Widget, view.left_margin(), table_y);
+
+        let x = f64::from(x);
+        let table_width: f64 = widths.iter().sum();
+
+        for (index, row) in rows.iter().enumerate() {
+            // Merge the separator space with the header.
+            if index == 1 {
+                continue;
+            }
+
+            let (line_y, mut height) = geometry[index];
+
+            if index == 0 {
+                height = geometry[1].0 + geometry[1].1 - line_y;
+            }
+
+            let (_, y) = view.buffer_to_window_coords(gtk::TextWindowType::Widget, 0, line_y);
+
+            let y = f64::from(y);
+            let height = f64::from(height);
+
+            if height <= 0.0 {
+                continue;
+            }
+
+            // Subtle teal header background.
+            if index == 0 {
+                cr.set_source_rgba(0.22, 0.50, 0.45, 0.13);
+
+                cr.rectangle(x, y, table_width, height);
+
+                let _ = cr.fill();
+            }
+
+            cr.select_font_face(
+                "Sans",
+                gtk::cairo::FontSlant::Normal,
+                if index == 0 {
+                    gtk::cairo::FontWeight::Bold
+                } else {
+                    gtk::cairo::FontWeight::Normal
+                },
+            );
+
+            let baseline = cr.font_extents().map_or(y + height / 2.0 + 5.0, |font| {
+                y + (height + font.ascent() - font.descent()) / 2.0
+            });
+
+            let mut cell_x = x;
+
+            for (column, cell) in row.iter().enumerate() {
+                let width = widths[column];
+
+                // Cell borders.
+                cr.set_source_rgba(rgb.0, rgb.1, rgb.2, 0.24);
+
+                cr.set_line_width(1.0);
+
+                cr.rectangle(cell_x, y, width, height);
+
+                let _ = cr.stroke();
+
+                // Cell content.
+                if cr.save().is_ok() {
+                    cr.rectangle(cell_x + 6.0, y, (width - 12.0).max(0.0), height);
+
+                    cr.clip();
+
+                    cr.set_source_rgb(rgb.0, rgb.1, rgb.2);
+
+                    cr.move_to(cell_x + 12.0, baseline);
+
+                    let _ = cr.show_text(cell);
+
+                    let _ = cr.restore();
+                }
+
+                cell_x += width;
+            }
+        }
+    }
+
+    let _ = cr.restore();
+}
+
 pub(crate) fn draw_task_checkboxes(
     view: &gtk::TextView,
     canvas: &gtk::DrawingArea,
     cr: &gtk::cairo::Context,
 ) {
     draw_horizontal_rules(view, canvas, cr);
+    draw_graphical_tables(view, canvas, cr);
     draw_link_pencils(view, canvas, cr);
 
     let Some(tag) = view.buffer().tag_table().lookup("ink-md-task") else {
@@ -2099,6 +2404,66 @@ mod tests {
     #[test]
     fn table_markers_remain_editable() {
         assert!(marker_ranges(Style::TableRow, "| Mass | 85 |",).is_empty());
+    }
+
+    #[test]
+    fn graphical_table_accepts_rectangular_rows() {
+        let table = simple_table(
+            "| Name | Mass |\n\
+             | --- | --- |\n\
+             | Rotor | 85 t |",
+        )
+        .unwrap();
+
+        assert_eq!(table.len(), 3);
+        assert_eq!(table[2][1], "85 t");
+    }
+
+    #[test]
+    fn graphical_table_rejects_irregular_rows() {
+        assert!(
+            simple_table(
+                "| A | B |\n\
+                 | --- | --- |\n\
+                 | C |"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn graphical_table_preserves_complex_source() {
+        assert!(
+            simple_table(
+                "| Name | Value |\n\
+                 | --- | --- |\n\
+                 | **Rotor** | 85 |"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn graphical_table_never_conceals_newlines() {
+        let text = "| A | B |\n| --- | --- |\n| C | D |\n";
+
+        let spans = parse(text);
+        let offsets = byte_offsets(text);
+        let concealed = conceal_ranges(text, &spans, &offsets);
+
+        assert!(!concealed.is_empty());
+
+        for item in concealed {
+            for range in item.markers {
+                let marker: String = text
+                    .chars()
+                    .skip(range.start as usize)
+                    .take((range.end - range.start) as usize)
+                    .collect();
+
+                assert!(!marker.contains('\n'));
+            }
+        }
     }
 
     #[test]
