@@ -75,6 +75,19 @@ pub(super) fn note(folder: &Path, source: &Path, name: &str) -> io::Result<PathB
 
     let target = folder.join(filename);
 
+    relocate_note(source, target)
+}
+
+pub(super) fn relocate_note(source: &Path, target: PathBuf) -> io::Result<PathBuf> {
+    if !fs::symlink_metadata(source)?.is_file()
+        || !source
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    {
+        return Err(io::Error::other("Invalid Markdown note"));
+    }
+
     if source == target {
         return Ok(target);
     }
@@ -99,7 +112,7 @@ pub(super) fn note(folder: &Path, source: &Path, name: &str) -> io::Result<PathB
     if let Err(error) = move_file(source, &target) {
         if has_ink && let Err(rollback) = move_file(&new_ink, &old_ink) {
             return Err(io::Error::other(format!(
-                "Rename failed: {error}. \
+                "Move failed: {error}. \
                  Ink rollback also failed: {rollback}. \
                  Your ink file remains at {}",
                 new_ink.display(),
@@ -120,6 +133,14 @@ pub(super) fn folder(source: &Path, name: &str) -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("Cannot rename this folder"))?;
 
     let target = parent.join(name);
+
+    relocate_folder(source, target)
+}
+
+pub(super) fn relocate_folder(source: &Path, target: PathBuf) -> io::Result<PathBuf> {
+    if !fs::symlink_metadata(source)?.is_dir() {
+        return Err(io::Error::other("Invalid source folder"));
+    }
 
     if target == source {
         return Ok(target);

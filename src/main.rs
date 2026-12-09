@@ -248,6 +248,84 @@ impl Editor {
         }
     }
 
+    fn request_move(self: &Rc<Self>, entry: notebook::Entry) {
+        if !self.file_actions_ready() {
+            return;
+        }
+
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+
+        let Some(root) = self.notebook.root() else {
+            return;
+        };
+
+        let dialog = gtk::FileDialog::builder()
+            .title("Move to notebook folder")
+            .modal(true)
+            .build();
+
+        dialog.set_initial_folder(Some(&gio::File::for_path(root)));
+
+        let weak = Rc::downgrade(self);
+
+        dialog.select_folder(Some(&window), gio::Cancellable::NONE, move |result| {
+            let Some(editor) = weak.upgrade() else {
+                return;
+            };
+
+            match result {
+                Ok(file) => {
+                    let Some(destination) = file.path() else {
+                        editor
+                            .show_error("Unsupported location", "Choose a local notebook folder.");
+                        return;
+                    };
+
+                    editor.move_entry(&entry, &destination);
+                }
+
+                Err(error) if !dialog_cancelled(&error) => {
+                    editor.show_error("Folder selection failed", &error.to_string());
+                }
+
+                _ => {}
+            }
+        });
+    }
+
+    fn move_entry(&self, entry: &notebook::Entry, destination: &Path) {
+        if !self.file_actions_ready() {
+            return;
+        }
+
+        let relative = self.affected_path(entry);
+
+        match self.notebook.move_entry(entry, destination) {
+            Ok(target) => {
+                if let Some(relative) = relative {
+                    let path = if entry.is_folder() {
+                        target.join(relative)
+                    } else {
+                        target
+                    };
+
+                    if let Some((previous, _)) = self.autosave_baseline.borrow_mut().as_mut() {
+                        *previous = path.clone();
+                    }
+
+                    self.path.replace(Some(path));
+                    self.update_title();
+                }
+            }
+
+            Err(error) => {
+                self.show_error("Cannot move entry", &error.to_string());
+            }
+        }
+    }
+
     fn request_trash(self: &Rc<Self>, entry: notebook::Entry) {
         if !self.file_actions_ready() {
             return;
@@ -1261,6 +1339,9 @@ fn build_ui(app: &gtk::Application) {
                         }
                         notebook::ContextAction::Duplicate => {
                             editor.duplicate_entry(&entry);
+                        }
+                        notebook::ContextAction::Move => {
+                            editor.request_move(entry);
                         }
                         notebook::ContextAction::Trash => {
                             editor.request_trash(entry);

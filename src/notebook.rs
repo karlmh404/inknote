@@ -21,6 +21,7 @@ pub(crate) enum Entry {
 pub(crate) enum ContextAction {
     Rename,
     Duplicate,
+    Move,
     Trash,
 }
 
@@ -106,6 +107,29 @@ fn checked_entry(root: &Path, entry: &Entry) -> io::Result<PathBuf> {
     }
 
     Ok(parent.to_path_buf())
+}
+
+fn relocate_entry(root: &Path, entry: &Entry, destination: &Path) -> io::Result<PathBuf> {
+    checked_entry(root, entry)?;
+
+    let destination = checked_folder(root, destination)?;
+    let source = entry.path();
+
+    let filename = source
+        .file_name()
+        .ok_or_else(|| io::Error::other("Invalid entry name"))?;
+
+    let target = destination.join(filename);
+
+    if entry.is_folder() {
+        if destination.starts_with(source) {
+            return Err(io::Error::other("Cannot move a folder into itself"));
+        }
+
+        rename::relocate_folder(source, target)
+    } else {
+        rename::relocate_note(source, target)
+    }
 }
 
 fn create_subfolder(root: &Path, parent: &Path, name: &str) -> io::Result<()> {
@@ -525,6 +549,25 @@ impl Notebook {
         Ok(target)
     }
 
+    pub(crate) fn move_entry(&self, entry: &Entry, destination: &Path) -> io::Result<PathBuf> {
+        let root = self
+            .root()
+            .ok_or_else(|| io::Error::other("Open a notebook first"))?;
+
+        let target = relocate_entry(&root, entry, destination)?;
+
+        if entry.is_folder()
+            && let Some(folder) = self.folder()
+            && let Ok(relative) = folder.strip_prefix(entry.path())
+        {
+            self.show_folder(target.join(relative), Vec::new());
+        }
+
+        self.refresh();
+
+        Ok(target)
+    }
+
     pub(crate) fn trash_entry(&self, entry: &Entry) -> io::Result<()> {
         let root = self
             .root()
@@ -737,6 +780,7 @@ impl Notebook {
             if !entry.is_folder() {
                 model.append(Some("Duplicate"), Some("entry.duplicate"));
             }
+            model.append(Some("Move to…"), Some("entry.move"));
             model.append(Some("Move to Trash"), Some("entry.trash"));
 
             let menu = gtk::MenuButton::new();
@@ -755,6 +799,7 @@ impl Notebook {
             for (name, operation) in [
                 ("rename", ContextAction::Rename),
                 ("duplicate", ContextAction::Duplicate),
+                ("move", ContextAction::Move),
                 ("trash", ContextAction::Trash),
             ] {
                 let action = gtk::gio::SimpleAction::new(name, None);
@@ -870,6 +915,103 @@ mod tests {
         assert!(checked_entry(&root, &Entry::Folder(link)).is_err());
 
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn moves_note_and_ink_together() {
+        use crate::ink::storage::sidecar_path;
+
+        let temporary = temporary_folder();
+        let root = fs::canonicalize(&temporary).unwrap();
+
+        let source = root.join("Physics.md");
+        let destination = root.join("Archive");
+
+        fs::create_dir(&destination).unwrap();
+        fs::write(&source, "# Physics").unwrap();
+        fs::write(sidecar_path(&source), "ink data").unwrap();
+
+        let target = relocate_entry(&root, &Entry::Note(source.clone()), &destination).unwrap();
+
+        assert_eq!(target, destination.join("Physics.md"));
+        assert!(!source.exists());
+        assert!(!sidecar_path(&source).exists());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "# Physics");
+        assert_eq!(
+            fs::read_to_string(sidecar_path(&target)).unwrap(),
+            "ink data",
+        );
+
+        fs::remove_dir_all(temporary).unwrap();
+    }
+
+    #[test]
+    fn moves_folder_with_contents() {
+        let temporary = temporary_folder();
+        let root = fs::canonicalize(&temporary).unwrap();
+
+        let source = root.join("Physics");
+        let destination = root.join("Archive");
+
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+
+        fs::write(source.join("Notes.md"), "notes").unwrap();
+
+        let target = relocate_entry(&root, &Entry::Folder(source.clone()), &destination).unwrap();
+
+        assert!(!source.exists());
+        assert_eq!(
+            fs::read_to_string(target.join("Notes.md")).unwrap(),
+            "notes",
+        );
+
+        fs::remove_dir_all(temporary).unwrap();
+    }
+
+    #[test]
+    fn moving_cannot_overwrite_existing_ink() {
+        use crate::ink::storage::sidecar_path;
+
+        let temporary = temporary_folder();
+        let root = fs::canonicalize(&temporary).unwrap();
+
+        let source = root.join("Note.md");
+        let destination = root.join("Archive");
+
+        fs::create_dir(&destination).unwrap();
+        fs::write(&source, "original").unwrap();
+
+        let occupied = sidecar_path(&destination.join("Note.md"));
+        fs::write(&occupied, "existing ink").unwrap();
+
+        assert!(relocate_entry(&root, &Entry::Note(source.clone()), &destination,).is_err());
+
+        assert_eq!(fs::read_to_string(source).unwrap(), "original");
+        assert_eq!(fs::read_to_string(occupied).unwrap(), "existing ink",);
+
+        fs::remove_dir_all(temporary).unwrap();
+    }
+
+    #[test]
+    fn moving_cannot_escape_notebook_or_enter_itself() {
+        let temporary = temporary_folder();
+        let root = fs::canonicalize(&temporary).unwrap();
+
+        let source = root.join("Physics");
+        let child = source.join("Child");
+
+        fs::create_dir_all(&child).unwrap();
+
+        let entry = Entry::Folder(source.clone());
+
+        assert!(relocate_entry(&root, &entry, &source).is_err());
+        assert!(relocate_entry(&root, &entry, &child).is_err());
+        assert!(relocate_entry(&root, &entry, root.parent().unwrap(),).is_err());
+
+        assert!(source.exists());
+
+        fs::remove_dir_all(temporary).unwrap();
     }
 
     #[test]
