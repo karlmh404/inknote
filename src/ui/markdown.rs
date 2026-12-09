@@ -222,20 +222,20 @@ fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 17] {
             .name("ink-md-table-header")
             .family("monospace")
             .weight(400)
-            .pixels_above_lines(6)
+            .pixels_above_lines(14)
             .pixels_below_lines(0)
             .build(),
         gtk::TextTag::builder()
             .name("ink-md-table-row")
             .family("monospace")
             .weight(400)
-            .pixels_above_lines(6)
+            .pixels_above_lines(14)
             .pixels_below_lines(0)
             .build(),
         gtk::TextTag::builder()
             .name("ink-md-table-block")
             .family("monospace")
-            .pixels_above_lines(6)
+            .pixels_above_lines(14)
             .pixels_below_lines(0)
             .build(),
     ];
@@ -368,7 +368,7 @@ fn marker_ranges(style: Style, text: &str) -> Vec<Range<usize>> {
     vec![0..size, text.len() - size..text.len()]
 }
 
-fn simple_table(text: &str) -> Option<Vec<Vec<String>>> {
+pub(super) fn simple_table(text: &str) -> Option<Vec<Vec<String>>> {
     let mut rows = Vec::new();
 
     for line in text.lines() {
@@ -387,7 +387,6 @@ fn simple_table(text: &str) -> Option<Vec<Vec<String>>> {
 
         if cells.iter().any(|cell| {
             cell.len() > 120
-                || !cell.is_ascii()
                 || cell.chars().any(|c| c.is_control())
                 || cell.contains(['\\', '`', '[', ']', '*', '_', '~', '<', '>', '&'])
         }) {
@@ -1354,6 +1353,77 @@ fn install_link_interaction(view: &gtk::TextView) {
     view.add_controller(click);
 }
 
+fn table_font(header: bool) -> gtk::pango::FontDescription {
+    let mut font = gtk::pango::FontDescription::from_string("Sans");
+
+    font.set_absolute_size(14.0 * f64::from(gtk::pango::SCALE));
+
+    font.set_weight(if header {
+        gtk::pango::Weight::Semibold
+    } else {
+        gtk::pango::Weight::Normal
+    });
+
+    font
+}
+
+fn table_widths(view: &gtk::TextView, rows: &[Vec<String>]) -> Vec<f64> {
+    let mut widths = vec![68.0_f64; rows[0].len()];
+
+    let layout = view.create_pango_layout(None);
+
+    layout.set_single_paragraph_mode(true);
+
+    for (index, row) in rows.iter().enumerate() {
+        if index == 1 {
+            continue;
+        }
+
+        layout.set_font_description(Some(&table_font(index == 0)));
+
+        for (column, cell) in row.iter().enumerate() {
+            layout.set_text(cell);
+
+            let (width, _) = layout.pixel_size();
+
+            widths[column] = widths[column].max(f64::from(width) + 24.0);
+        }
+    }
+
+    // Reserve room for the edit control in both modes.
+    let available = f64::from(
+        (view.visible_rect().width() - view.left_margin() - view.right_margin() - 44).max(1),
+    );
+
+    let total: f64 = widths.iter().sum();
+
+    if total > available {
+        for width in &mut widths {
+            *width *= available / total;
+        }
+    }
+
+    widths
+}
+
+fn draw_table_pencil(cr: &gtk::cairo::Context, x: f64, y: f64) {
+    cr.set_line_width(1.5);
+    cr.set_line_join(gtk::cairo::LineJoin::Round);
+
+    cr.new_path();
+    cr.move_to(x, y + 9.0);
+    cr.line_to(x + 9.0, y);
+    cr.line_to(x + 12.0, y + 3.0);
+    cr.line_to(x + 3.0, y + 12.0);
+    cr.line_to(x - 1.0, y + 13.0);
+    cr.close_path();
+
+    cr.move_to(x + 7.0, y + 2.0);
+    cr.line_to(x + 10.0, y + 5.0);
+
+    let _ = cr.stroke();
+}
+
 fn draw_graphical_tables(
     view: &gtk::TextView,
     canvas: &gtk::DrawingArea,
@@ -1380,13 +1450,6 @@ fn draw_graphical_tables(
     cr.translate(f64::from(origin.x()), f64::from(origin.y()));
 
     let visible = view.visible_rect();
-    let color = view.color();
-
-    let rgb = (
-        f64::from(color.red()),
-        f64::from(color.green()),
-        f64::from(color.blue()),
-    );
 
     let (left, top) =
         view.buffer_to_window_coords(gtk::TextWindowType::Widget, visible.x(), visible.y());
@@ -1399,7 +1462,19 @@ fn draw_graphical_tables(
     );
 
     cr.clip();
-    cr.set_font_size(14.0);
+
+    let color = view.color();
+
+    let rgb = (
+        f64::from(color.red()),
+        f64::from(color.green()),
+        f64::from(color.blue()),
+    );
+
+    let layout = view.create_pango_layout(None);
+
+    layout.set_single_paragraph_mode(true);
+    layout.set_ellipsize(gtk::pango::EllipsizeMode::End);
 
     for range in current_hidden_ranges(&buffer, &tag) {
         let first = buffer.iter_at_offset(range.start);
@@ -1422,7 +1497,6 @@ fn draw_graphical_tables(
             continue;
         };
 
-        // Ensure every row is actually concealed.
         let mut geometry = Vec::new();
 
         for index in 0..rows.len() {
@@ -1441,59 +1515,25 @@ fn draw_graphical_tables(
             continue;
         }
 
-        let columns = rows[0].len();
-        let mut widths = vec![64.0_f64; columns];
-
-        // Automatically calculate column widths.
-        for (index, row) in rows.iter().enumerate() {
-            if index == 1 {
-                continue;
-            }
-
-            cr.select_font_face(
-                "Sans",
-                gtk::cairo::FontSlant::Normal,
-                if index == 0 {
-                    gtk::cairo::FontWeight::Bold
-                } else {
-                    gtk::cairo::FontWeight::Normal
-                },
-            );
-
-            for (column, cell) in row.iter().enumerate() {
-                if let Ok(extents) = cr.text_extents(cell) {
-                    widths[column] = widths[column].max(extents.x_advance() + 24.0);
-                }
-            }
-        }
-
-        let available =
-            f64::from((visible.width() - view.left_margin() - view.right_margin()).max(1));
-
-        let total: f64 = widths.iter().sum();
-
-        if total > available {
-            for width in &mut widths {
-                *width *= available / total;
-            }
-        }
+        let widths = table_widths(view, &rows);
+        let table_width: f64 = widths.iter().sum();
 
         let (x, _) =
             view.buffer_to_window_coords(gtk::TextWindowType::Widget, view.left_margin(), table_y);
 
         let x = f64::from(x);
-        let table_width: f64 = widths.iter().sum();
 
         for (index, row) in rows.iter().enumerate() {
-            // Merge the separator space with the header.
             if index == 1 {
                 continue;
             }
 
-            let (line_y, mut height) = geometry[index];
+            // Use one physical row for the graphical header.
+            // The first source line becomes top whitespace.
+            let (line_y, height) = geometry[if index == 0 { 1 } else { index }];
 
-            if index == 0 {
-                height = geometry[1].0 + geometry[1].1 - line_y;
+            if line_y + height < visible.y() || line_y > visible.y() + visible.height() {
+                continue;
             }
 
             let (_, y) = view.buffer_to_window_coords(gtk::TextWindowType::Widget, 0, line_y);
@@ -1505,7 +1545,6 @@ fn draw_graphical_tables(
                 continue;
             }
 
-            // Subtle teal header background.
             if index == 0 {
                 cr.set_source_rgba(0.22, 0.50, 0.45, 0.13);
 
@@ -1514,26 +1553,13 @@ fn draw_graphical_tables(
                 let _ = cr.fill();
             }
 
-            cr.select_font_face(
-                "Sans",
-                gtk::cairo::FontSlant::Normal,
-                if index == 0 {
-                    gtk::cairo::FontWeight::Bold
-                } else {
-                    gtk::cairo::FontWeight::Normal
-                },
-            );
-
-            let baseline = cr.font_extents().map_or(y + height / 2.0 + 5.0, |font| {
-                y + (height + font.ascent() - font.descent()) / 2.0
-            });
+            layout.set_font_description(Some(&table_font(index == 0)));
 
             let mut cell_x = x;
 
             for (column, cell) in row.iter().enumerate() {
                 let width = widths[column];
 
-                // Cell borders.
                 cr.set_source_rgba(rgb.0, rgb.1, rgb.2, 0.24);
 
                 cr.set_line_width(1.0);
@@ -1542,27 +1568,171 @@ fn draw_graphical_tables(
 
                 let _ = cr.stroke();
 
-                // Cell content.
                 if cr.save().is_ok() {
-                    cr.rectangle(cell_x + 6.0, y, (width - 12.0).max(0.0), height);
+                    let content_width = (width - 20.0).max(1.0);
+
+                    cr.rectangle(cell_x + 10.0, y, content_width, height);
 
                     cr.clip();
 
+                    layout.set_width((content_width * f64::from(gtk::pango::SCALE)) as i32);
+
+                    // Respect Markdown column alignment.
+                    let alignment = &rows[1][column];
+
+                    layout.set_alignment(
+                        if alignment.starts_with(':') && alignment.ends_with(':') {
+                            gtk::pango::Alignment::Center
+                        } else if alignment.ends_with(':') {
+                            gtk::pango::Alignment::Right
+                        } else {
+                            gtk::pango::Alignment::Left
+                        },
+                    );
+
+                    layout.set_text(cell);
+
+                    let (_, text_height) = layout.pixel_size();
+
                     cr.set_source_rgb(rgb.0, rgb.1, rgb.2);
 
-                    cr.move_to(cell_x + 12.0, baseline);
+                    cr.move_to(cell_x + 10.0, y + (height - f64::from(text_height)) / 2.0);
 
-                    let _ = cr.show_text(cell);
+                    pangocairo::functions::show_layout(cr, &layout);
 
                     let _ = cr.restore();
                 }
 
                 cell_x += width;
             }
+
+            if index == 0 && view.is_editable() {
+                cr.set_source_rgba(rgb.0, rgb.1, rgb.2, 0.60);
+
+                draw_table_pencil(cr, x + table_width + 15.0, y + height / 2.0 - 6.0);
+            }
         }
     }
 
     let _ = cr.restore();
+}
+
+// Shared table geometry for touchscreen editing.
+
+fn table_edit_hit(view: &gtk::TextView, x: f64, y: f64) -> Option<i32> {
+    if !view.is_editable() {
+        return None;
+    }
+
+    let buffer = view.buffer();
+
+    let tag = buffer.tag_table().lookup("ink-md-table-block")?;
+
+    let hidden = buffer.tag_table().lookup("ink-md-hidden")?;
+
+    for range in current_hidden_ranges(&buffer, &tag) {
+        let first = buffer.iter_at_offset(range.start);
+
+        if !first.has_tag(&hidden) {
+            continue;
+        }
+
+        let Some(header) = buffer.iter_at_line(first.line() + 1) else {
+            continue;
+        };
+
+        if !header.has_tag(&hidden) {
+            continue;
+        }
+
+        let (line_y, height) = view.line_yrange(&header);
+
+        let (left, top) =
+            view.buffer_to_window_coords(gtk::TextWindowType::Widget, view.left_margin(), line_y);
+
+        let top = f64::from(top);
+
+        if y < top || y > top + f64::from(height) {
+            continue;
+        }
+
+        let raw = buffer.text(&first, &buffer.iter_at_offset(range.end), true);
+
+        let Some(rows) = simple_table(raw.as_str()) else {
+            continue;
+        };
+
+        let width: f64 = table_widths(view, &rows).iter().sum();
+
+        let edge = f64::from(left) + width;
+
+        if x >= edge + 4.0 && x <= edge + 42.0 {
+            return Some(range.start);
+        }
+    }
+
+    None
+}
+
+fn install_table_interaction(view: &gtk::TextView) {
+    let click = gtk::GestureClick::new();
+
+    click.set_button(1);
+
+    click.set_propagation_phase(gtk::PropagationPhase::Capture);
+
+    let pressed = Rc::new(Cell::new(None));
+
+    {
+        let pressed = Rc::clone(&pressed);
+        let weak = view.downgrade();
+
+        click.connect_pressed(move |gesture, _, x, y| {
+            pressed.set(None);
+
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+
+            if let Some(offset) = table_edit_hit(&view, x, y) {
+                pressed.set(Some((offset, x, y)));
+
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+            }
+        });
+    }
+
+    {
+        let pressed = Rc::clone(&pressed);
+
+        click.connect_stopped(move |_| {
+            pressed.set(None);
+        });
+    }
+
+    {
+        let weak = view.downgrade();
+
+        click.connect_released(move |_, _, x, y| {
+            let Some((offset, start_x, start_y)) = pressed.take() else {
+                return;
+            };
+
+            if (x - start_x).hypot(y - start_y) > 12.0 {
+                return;
+            }
+
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+
+            if table_edit_hit(&view, x, y) == Some(offset) {
+                super::formatting::edit_table_at(&view, offset);
+            }
+        });
+    }
+
+    view.add_controller(click);
 }
 
 pub(crate) fn draw_task_checkboxes(
@@ -1775,6 +1945,7 @@ pub(crate) fn install(
 
     install_task_interaction(view, &tags[Style::Task as usize]);
     install_link_interaction(view);
+    install_table_interaction(view);
 
     let hidden = gtk::TextTag::builder()
         .name("ink-md-hidden")
@@ -2464,6 +2635,20 @@ mod tests {
                 assert!(!marker.contains('\n'));
             }
         }
+    }
+
+    #[test]
+    fn graphical_tables_support_unicode() {
+        let rows = simple_table(
+            "| Matière | Valeur |\n\
+             | --- | --- |\n\
+             | Énergie | 25 °C |\n\
+             | العربية | 你好 |",
+        )
+        .unwrap();
+
+        assert_eq!(rows[2][0], "Énergie");
+        assert_eq!(rows[3][0], "العربية");
     }
 
     #[test]

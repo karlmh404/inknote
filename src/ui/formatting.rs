@@ -63,7 +63,7 @@ pub(crate) fn install(workspace: &gtk::Box, view: &gtk::TextView, type_button: &
         ("&lt;/&gt;", "Inline code", Format::Inline("`")),
         ("❝", "Blockquote", Format::Block(Block::Quote)),
         ("―", "Horizontal divider", Format::Divider),
-        ("▦", "Insert table", Format::InsertTable),
+        ("▦", "Insert or edit table", Format::InsertTable),
         ("↗", "Insert link", Format::InsertLink),
     ];
 
@@ -109,7 +109,8 @@ pub(crate) fn install(workspace: &gtk::Box, view: &gtk::TextView, type_button: &
                     insert_divider(&buffer);
                 }
                 Format::InsertTable => {
-                    insert_table(&buffer);
+                    edit_table_at(&view, buffer.cursor_position());
+                    return;
                 }
                 Format::InsertLink => {
                     insert_link(&buffer);
@@ -498,39 +499,499 @@ fn table_template(columns: usize, rows: usize) -> String {
     result
 }
 
-fn insert_table(buffer: &gtk::TextBuffer) {
-    let mut position = if let Some((_, end)) = buffer.selection_bounds() {
-        end
-    } else {
-        buffer.iter_at_offset(buffer.cursor_position())
-    };
+const MAX_TABLE_COLUMNS: usize = 8;
+const MAX_TABLE_ROWS: usize = 49;
 
-    if !position.ends_line() {
-        position.forward_to_line_end();
+type TableEntries = Vec<Vec<gtk::Entry>>;
+
+fn table_source(cells: &[Vec<String>], alignments: &[String]) -> String {
+    let mut result = String::new();
+
+    for (index, row) in cells.iter().enumerate() {
+        result.push('|');
+
+        for cell in row {
+            result.push(' ');
+            result.push_str(cell.trim());
+            result.push_str(" |");
+        }
+
+        result.push('\n');
+
+        if index == 0 {
+            result.push('|');
+
+            for column in 0..row.len() {
+                let alignment = alignments.get(column).map_or("---", String::as_str);
+
+                result.push(' ');
+                result.push_str(alignment);
+                result.push_str(" |");
+            }
+
+            result.push('\n');
+        }
     }
 
-    let offset = position.offset();
+    result.pop();
+    result
+}
 
-    let prefix = if position.starts_line() { "\n" } else { "\n\n" };
+fn table_at_character(text: &str, offset: i32) -> Option<std::ops::Range<i32>> {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
 
-    let table = table_template(3, 3);
+    let byte = text
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(text.len()))
+        .nth(usize::try_from(offset).ok()?)?;
 
-    let content = format!("{prefix}{table}\n");
+    Parser::new_ext(
+        text,
+        Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH,
+    )
+    .into_offset_iter()
+    .find_map(|(event, range)| {
+        if matches!(event, Event::Start(Tag::Table(_))) && range.start <= byte && byte < range.end {
+            let body = text.get(range.clone())?.trim_end_matches(['\n', '\r']);
 
-    buffer.begin_user_action();
+            let first = text[..range.start].chars().count() as i32;
 
-    buffer.insert(&mut position, &content);
+            let last = first + body.chars().count() as i32;
 
-    // Select the first heading for immediate editing.
+            return Some(first..last);
+        }
 
-    let first = offset + prefix.len() as i32 + 2;
+        None
+    })
+}
 
-    buffer.select_range(
-        &buffer.iter_at_offset(first + 8),
-        &buffer.iter_at_offset(first),
-    );
+fn rebuild_table_entries(
+    grid: &gtk::Grid,
+    entries: &std::cell::RefCell<TableEntries>,
+    values: &std::cell::RefCell<Vec<Vec<String>>>,
+    rows: usize,
+    columns: usize,
+) {
+    {
+        let entries = entries.borrow();
+        let mut values = values.borrow_mut();
 
-    buffer.end_user_action();
+        for (i, row) in entries.iter().enumerate() {
+            for (j, entry) in row.iter().enumerate() {
+                values[i][j] = entry.text().to_string();
+            }
+        }
+    }
+
+    while let Some(child) = grid.first_child() {
+        grid.remove(&child);
+    }
+
+    let values = values.borrow();
+
+    let mut next = Vec::new();
+
+    for (i, row) in values.iter().take(rows).enumerate() {
+        let mut new_row = Vec::new();
+
+        for (j, value) in row.iter().take(columns).enumerate() {
+            let entry = gtk::Entry::new();
+
+            entry.set_text(value);
+            entry.set_width_chars(13);
+            entry.set_hexpand(true);
+            entry.set_size_request(110, 40);
+            entry.set_max_length(120);
+
+            if i == 0 {
+                entry.add_css_class("heading");
+                entry.set_placeholder_text(Some("Heading"));
+            } else {
+                entry.set_placeholder_text(Some("Cell"));
+            }
+
+            grid.attach(&entry, j as i32, i as i32, 1, 1);
+
+            new_row.push(entry);
+        }
+
+        next.push(new_row);
+    }
+
+    entries.replace(next);
+}
+
+// Preserve unchanged portions of existing text.
+
+fn replace_table_fragment(buffer: &gtk::TextBuffer, offset: i32, old: &str, new: &str) {
+    if old == new {
+        return;
+    }
+
+    let old_chars: Vec<_> = old.chars().collect();
+    let new_chars: Vec<_> = new.chars().collect();
+
+    let prefix = old_chars
+        .iter()
+        .zip(&new_chars)
+        .take_while(|(a, b)| a == b)
+        .count();
+
+    let suffix = old_chars[prefix..]
+        .iter()
+        .rev()
+        .zip(new_chars[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+
+    let mut start = buffer.iter_at_offset(offset + prefix as i32);
+
+    let mut end = buffer.iter_at_offset(offset + (old_chars.len() - suffix) as i32);
+
+    buffer.delete(&mut start, &mut end);
+
+    let replacement: String = new_chars[prefix..new_chars.len() - suffix].iter().collect();
+
+    buffer.insert(&mut start, &replacement);
+}
+
+fn replace_existing_table(buffer: &gtk::TextBuffer, offset: i32, old: &str, new: &str) {
+    let old_lines: Vec<_> = old.split('\n').collect();
+
+    let new_lines: Vec<_> = new.split('\n').collect();
+
+    if old_lines.len() == new_lines.len() {
+        let mut position = offset;
+        let mut changes = Vec::new();
+
+        for (before, after) in old_lines.iter().zip(&new_lines) {
+            changes.push((position, *before, *after));
+
+            position += before.chars().count() as i32 + 1;
+        }
+
+        // Edit backwards so earlier offsets remain valid.
+        for (position, before, after) in changes.into_iter().rev() {
+            replace_table_fragment(buffer, position, before, after);
+        }
+    } else {
+        replace_table_fragment(buffer, offset, old, new);
+    }
+}
+
+pub(super) fn edit_table_at(view: &gtk::TextView, offset: i32) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    if !view.is_editable() {
+        return;
+    }
+
+    let buffer = view.buffer();
+
+    let document = buffer
+        .text(&buffer.start_iter(), &buffer.end_iter(), true)
+        .to_string();
+
+    if document.len() > 256 * 1024 {
+        link_message(
+            view,
+            "Document too large",
+            "The graphical table editor is limited to 256 KiB documents.",
+        );
+        return;
+    }
+
+    let existing = table_at_character(&document, offset);
+
+    let mut original_table = String::new();
+
+    let mut parsed = if let Some(range) = &existing {
+        original_table = buffer
+            .text(
+                &buffer.iter_at_offset(range.start),
+                &buffer.iter_at_offset(range.end),
+                true,
+            )
+            .to_string();
+
+        let Some(rows) = super::markdown::simple_table(&original_table) else {
+            link_message(
+                view,
+                "Complex Markdown table",
+                "Edit this table using its original Markdown syntax.",
+            );
+            return;
+        };
+
+        rows
+    } else {
+        let template = table_template(3, 3);
+
+        let Some(rows) = super::markdown::simple_table(&template) else {
+            return;
+        };
+
+        rows
+    };
+
+    let alignments = parsed.remove(1);
+
+    let columns = parsed[0].len();
+    let rows = parsed.len().saturating_sub(1).max(1);
+
+    let mut initial = vec![vec![String::new(); MAX_TABLE_COLUMNS]; MAX_TABLE_ROWS + 1];
+
+    for (i, row) in parsed.iter().enumerate() {
+        for (j, value) in row.iter().enumerate() {
+            initial[i][j] = value.clone();
+        }
+    }
+
+    let values = Rc::new(RefCell::new(initial));
+
+    let entries = Rc::new(RefCell::new(TableEntries::new()));
+
+    let dialog = gtk::Window::builder()
+        .title(if existing.is_some() {
+            "Edit table"
+        } else {
+            "Create table"
+        })
+        .modal(true)
+        .destroy_with_parent(true)
+        .default_width(620)
+        .default_height(440)
+        .build();
+
+    if let Some(parent) = view
+        .root()
+        .and_then(|root| root.downcast::<gtk::Window>().ok())
+    {
+        dialog.set_transient_for(Some(&parent));
+    }
+
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+
+    dialog.set_child(Some(&content));
+
+    content.set_spacing(12);
+    content.set_margin_top(16);
+    content.set_margin_bottom(16);
+    content.set_margin_start(16);
+    content.set_margin_end(16);
+
+    let controls = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+
+    let row_count = gtk::SpinButton::with_range(1.0, MAX_TABLE_ROWS as f64, 1.0);
+
+    let column_count = gtk::SpinButton::with_range(1.0, MAX_TABLE_COLUMNS as f64, 1.0);
+
+    row_count.set_value(rows as f64);
+    column_count.set_value(columns as f64);
+
+    row_count.set_size_request(100, 44);
+    column_count.set_size_request(100, 44);
+
+    controls.append(&gtk::Label::new(Some("Rows")));
+
+    controls.append(&row_count);
+
+    controls.append(&gtk::Label::new(Some("Columns")));
+
+    controls.append(&column_count);
+    content.append(&controls);
+
+    let hint = gtk::Label::new(Some(
+        "The first row contains headings. \
+         Reducing dimensions removes cells when applied.",
+    ));
+
+    hint.set_wrap(true);
+    hint.set_xalign(0.0);
+    content.append(&hint);
+
+    let grid = gtk::Grid::new();
+
+    grid.set_row_spacing(6);
+    grid.set_column_spacing(6);
+    grid.set_hexpand(true);
+
+    let scroll = gtk::ScrolledWindow::builder()
+        .hexpand(true)
+        .vexpand(true)
+        .min_content_height(220)
+        .child(&grid)
+        .build();
+
+    content.append(&scroll);
+
+    let error = gtk::Label::new(None);
+
+    error.set_wrap(true);
+    error.set_xalign(0.0);
+    error.add_css_class("error");
+
+    content.append(&error);
+
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+
+    actions.set_halign(gtk::Align::End);
+    actions.set_margin_top(6);
+
+    let cancel = gtk::Button::with_label("Cancel");
+
+    cancel.set_size_request(110, 44);
+
+    let apply = gtk::Button::with_label(if existing.is_some() {
+        "Apply changes"
+    } else {
+        "Insert table"
+    });
+
+    apply.set_size_request(140, 44);
+    apply.add_css_class("suggested-action");
+
+    actions.append(&cancel);
+    actions.append(&apply);
+
+    content.append(&actions);
+
+    {
+        let weak_dialog = dialog.downgrade();
+
+        cancel.connect_clicked(move |_| {
+            if let Some(dialog) = weak_dialog.upgrade() {
+                dialog.close();
+            }
+        });
+    }
+
+    rebuild_table_entries(&grid, &entries, &values, rows + 1, columns);
+
+    // Resizing preserves entries until changes are applied.
+    // Weak widget references avoid ownership cycles.
+
+    let resize = {
+        let grid = grid.downgrade();
+        let row_count = row_count.downgrade();
+        let column_count = column_count.downgrade();
+        let entries = Rc::clone(&entries);
+        let values = Rc::clone(&values);
+
+        Rc::new(move || {
+            let Some(grid) = grid.upgrade() else {
+                return;
+            };
+
+            let Some(rows) = row_count.upgrade() else {
+                return;
+            };
+
+            let Some(columns) = column_count.upgrade() else {
+                return;
+            };
+
+            rebuild_table_entries(
+                &grid,
+                &entries,
+                &values,
+                rows.value_as_int() as usize + 1,
+                columns.value_as_int() as usize,
+            );
+        })
+    };
+
+    {
+        let resize = Rc::clone(&resize);
+
+        row_count.connect_value_changed(move |_| {
+            resize();
+        });
+    }
+
+    column_count.connect_value_changed(move |_| {
+        resize();
+    });
+
+    let weak_view = view.downgrade();
+
+    let weak_dialog = dialog.downgrade();
+
+    apply.connect_clicked(move |_| {
+        let Some(dialog) = weak_dialog.upgrade() else {
+            return;
+        };
+
+        let Some(view) = weak_view.upgrade() else {
+            dialog.close();
+            return;
+        };
+
+        let buffer = view.buffer();
+
+        let current = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+
+        if current.as_str() != document || !view.is_editable() {
+            error.set_label("The document changed. Close and reopen the editor.");
+            return;
+        }
+
+        let cells: Vec<Vec<String>> = entries
+            .borrow()
+            .iter()
+            .map(|row| row.iter().map(|entry| entry.text().to_string()).collect())
+            .collect();
+
+        let new_source = table_source(&cells, &alignments);
+
+        if cells.iter().flatten().any(|cell| cell.contains('|'))
+            || super::markdown::simple_table(&new_source).is_none()
+        {
+            error.set_label(
+                "Use plain text in cells. Markdown pipes \
+                 and complex formatting are not supported here.",
+            );
+            return;
+        }
+
+        buffer.begin_user_action();
+
+        if let Some(range) = &existing {
+            replace_existing_table(&buffer, range.start, &original_table, &new_source);
+
+            let end = range.start + new_source.chars().count() as i32;
+
+            let mut position = buffer.iter_at_offset(end);
+
+            // Move outside the table when possible.
+            if position.forward_line() {
+                buffer.place_cursor(&position);
+            } else if range.start > 0 {
+                buffer.place_cursor(&buffer.iter_at_offset(range.start - 1));
+            } else {
+                buffer.place_cursor(&position);
+            }
+        } else {
+            let mut position = buffer.iter_at_offset(offset.clamp(0, buffer.char_count()));
+
+            if !position.ends_line() {
+                position.forward_to_line_end();
+            }
+
+            buffer.insert(&mut position, &format!("\n\n{new_source}\n\n"));
+
+            buffer.place_cursor(&position);
+        }
+
+        buffer.end_user_action();
+
+        dialog.close();
+        view.grab_focus();
+    });
+
+    dialog.present();
 }
 
 fn insert_divider(buffer: &gtk::TextBuffer) {
@@ -804,6 +1265,39 @@ mod tests {
         assert_eq!(table.lines().count(), 22);
 
         assert_eq!(table.lines().next().unwrap().matches('|').count(), 9,);
+    }
+
+    #[test]
+    fn table_editor_preserves_column_alignment() {
+        let cells = vec![
+            vec!["Name".into(), "Mass".into()],
+            vec!["Rotor".into(), "85 t".into()],
+        ];
+
+        let source = table_source(&cells, &[":---".into(), "---:".into()]);
+
+        assert!(source.contains("| :--- | ---: |"));
+        assert!(source.contains("| Rotor | 85 t |"));
+    }
+
+    #[test]
+    fn table_editor_serializes_unicode_cells() {
+        let cells = vec![vec!["Matière".into()], vec!["Énergie".into()]];
+
+        let source = table_source(&cells, &[]);
+
+        assert!(super::super::markdown::simple_table(&source).is_some());
+    }
+
+    #[test]
+    fn table_editor_finds_unicode_offsets() {
+        let text = "Révision\n\n| A |\n| --- |\n| B |\n";
+
+        let position = "Révision\n\n| ".chars().count() as i32;
+
+        let range = table_at_character(text, position).unwrap();
+
+        assert_eq!(range.start, "Révision\n\n".chars().count() as i32,);
     }
 
     #[test]
