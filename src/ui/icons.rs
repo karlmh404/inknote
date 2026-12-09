@@ -217,13 +217,19 @@ pub(crate) fn widget(icon: ToolIcon) -> gtk::DrawingArea {
             }
 
             ToolIcon::Eraser => {
-                line(
-                    cr,
-                    &[(3., 12.), (12., 3.), (21., 12.), (12., 21.), (3., 12.)],
-                );
+                cr.move_to(3., 13.);
+                cr.line_to(14., 2.8);
+                cr.curve_to(15., 1.8, 16., 2., 17., 3.);
+                cr.line_to(22., 8.);
+                cr.curve_to(23., 9., 23., 10., 22., 11.);
+                cr.line_to(12., 21.);
+                cr.line_to(9., 21.);
+                cr.line_to(3., 15.);
+                cr.curve_to(2.4, 14.4, 2.4, 13.6, 3., 13.);
+                cr.close_path();
 
-                line(cr, &[(7.5, 7.5), (16.5, 16.5)]);
-                line(cr, &[(12., 21.), (22., 21.)]);
+                line(cr, &[(7.5, 8.8), (16., 17.)]);
+                line(cr, &[(11., 21.), (22., 21.)]);
             }
 
             ToolIcon::Undo => {

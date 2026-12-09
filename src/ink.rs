@@ -102,6 +102,7 @@ pub struct InkLayer {
     page: gtk::Box,
     canvas: gtk::DrawingArea,
     layout_pending: Rc<Cell<bool>>,
+    layout_refresh_queued: Rc<Cell<bool>>,
     ink: Rc<RefCell<Ink>>,
     touch: TouchInput,
     changed: ChangeSignal,
@@ -284,6 +285,7 @@ impl InkLayer {
             page,
             canvas,
             layout_pending,
+            layout_refresh_queued: Rc::new(Cell::new(false)),
             ink,
             touch,
             changed,
@@ -377,16 +379,30 @@ impl InkLayer {
     }
 
     pub fn refresh_after_layout(&self) {
-        if self.layout_pending.replace(true) {
-            return;
+        self.schedule_layout_refresh(true);
+    }
+
+    pub fn refresh_visible_after_layout(&self) {
+        self.schedule_layout_refresh(false);
+    }
+
+    fn schedule_layout_refresh(&self, hide_ink: bool) {
+        if hide_ink {
+            self.layout_pending.set(true);
         }
 
         self.canvas.queue_draw();
 
+        if self.layout_refresh_queued.replace(true) {
+            return;
+        }
+
         let pending = Rc::clone(&self.layout_pending);
+        let queued = Rc::clone(&self.layout_refresh_queued);
 
         self.canvas.add_tick_callback(move |canvas, clock| {
             let pending = Rc::clone(&pending);
+            let queued = Rc::clone(&queued);
             let canvas = canvas.downgrade();
 
             let handler = Rc::new(RefCell::new(None));
@@ -394,6 +410,7 @@ impl InkLayer {
 
             let id = clock.connect_after_paint(move |clock| {
                 pending.set(false);
+                queued.set(false);
 
                 if let Some(canvas) = canvas.upgrade() {
                     canvas.queue_draw();
