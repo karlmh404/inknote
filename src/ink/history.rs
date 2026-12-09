@@ -1,4 +1,5 @@
 use super::Stroke;
+use super::text_history::TextEdit;
 
 const HISTORY_LIMIT: usize = 100;
 
@@ -14,7 +15,18 @@ pub(super) enum Edit<A> {
 }
 
 impl<A> Edit<A> {
+    #[cfg(test)]
     pub(super) fn apply(self, strokes: &mut Vec<Stroke>, anchors: &mut Vec<A>) -> Self {
+        self.apply_with(strokes, anchors, |_| {}, |_| {})
+    }
+
+    pub(super) fn apply_with(
+        self,
+        strokes: &mut Vec<Stroke>,
+        anchors: &mut Vec<A>,
+        freeze: impl Fn(&mut A),
+        thaw: impl Fn(&mut A),
+    ) -> Self {
         assert_eq!(strokes.len(), anchors.len());
 
         match self {
@@ -22,10 +34,12 @@ impl<A> Edit<A> {
                 let mut entries = Vec::with_capacity(indices.len());
 
                 for index in indices.into_iter().rev() {
+                    let mut anchor = anchors.remove(index);
+                    freeze(&mut anchor);
                     entries.push(Entry {
                         index,
                         stroke: strokes.remove(index),
-                        anchor: anchors.remove(index),
+                        anchor,
                     });
                 }
 
@@ -37,7 +51,8 @@ impl<A> Edit<A> {
             Self::Insert(entries) => {
                 let mut indices = Vec::with_capacity(entries.len());
 
-                for entry in entries {
+                for mut entry in entries {
+                    thaw(&mut entry.anchor);
                     indices.push(entry.index);
 
                     strokes.insert(entry.index, entry.stroke);
@@ -50,9 +65,14 @@ impl<A> Edit<A> {
     }
 }
 
+pub(super) enum Action<A> {
+    Ink(Edit<A>),
+    Text(TextEdit),
+}
+
 pub(super) struct History<A> {
-    undo: Vec<Edit<A>>,
-    redo: Vec<Edit<A>>,
+    undo: Vec<Action<A>>,
+    redo: Vec<Action<A>>,
 }
 
 impl<A> Default for History<A> {
@@ -66,33 +86,45 @@ impl<A> Default for History<A> {
 
 impl<A> History<A> {
     pub(super) fn record(&mut self, inverse: Edit<A>) {
+        self.record_action(Action::Ink(inverse));
+    }
+
+    pub(super) fn record_text(&mut self, edit: TextEdit) {
+        self.record_action(Action::Text(edit));
+    }
+
+    fn record_action(&mut self, action: Action<A>) {
         self.redo.clear();
 
         if self.undo.len() == HISTORY_LIMIT {
             self.undo.remove(0);
         }
 
-        self.undo.push(inverse);
+        self.undo.push(action);
     }
 
-    pub(super) fn step(
-        &mut self,
-        redo: bool,
-        strokes: &mut Vec<Stroke>,
-        anchors: &mut Vec<A>,
-    ) -> bool {
-        let (source, destination) = if redo {
-            (&mut self.redo, &mut self.undo)
+    pub(super) fn take(&mut self, redo: bool) -> Option<Action<A>> {
+        if redo {
+            self.redo.pop()
         } else {
-            (&mut self.undo, &mut self.redo)
-        };
+            self.undo.pop()
+        }
+    }
 
-        let Some(edit) = source.pop() else {
+    pub(super) fn finish(&mut self, redo: bool, action: Action<A>) {
+        if redo {
+            self.undo.push(action);
+        } else {
+            self.redo.push(action);
+        }
+    }
+
+    #[cfg(test)]
+    fn step(&mut self, redo: bool, strokes: &mut Vec<Stroke>, anchors: &mut Vec<A>) -> bool {
+        let Some(Action::Ink(edit)) = self.take(redo) else {
             return false;
         };
-
-        destination.push(edit.apply(strokes, anchors));
-
+        self.finish(redo, Action::Ink(edit.apply(strokes, anchors)));
         true
     }
 

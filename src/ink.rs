@@ -1,8 +1,10 @@
 mod anchor;
 mod eraser;
 mod history;
+mod text_history;
 
-use history::{Edit, History};
+use history::{Action, Edit, History};
+use text_history::{Capture, Delta};
 pub(crate) mod storage;
 mod touch;
 
@@ -13,7 +15,7 @@ use gtk::prelude::*;
 use touch::TouchInput;
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 type Point = (f64, f64);
 mod style;
@@ -98,6 +100,89 @@ impl Ink {
     }
 }
 
+// The recorder holds weak references to the document state: buffer signal
+// handlers must not keep an editor alive after its window closes.
+struct TextRecorder {
+    capture: Rc<RefCell<Capture>>,
+    ink: Weak<RefCell<Ink>>,
+    anchors: Weak<RefCell<Anchors>>,
+    history: Weak<RefCell<History<anchor::Anchor>>>,
+    changed: ChangeSignal,
+}
+
+impl TextRecorder {
+    fn before_edit(&self, buffer: &gtk::TextBuffer, delta: Option<Delta>) {
+        let mut capture = self.capture.borrow_mut();
+        if capture.suspended {
+            return;
+        }
+        if let (Some(ink), Some(anchors)) = (self.ink.upgrade(), self.anchors.upgrade()) {
+            let mut anchors = anchors.borrow_mut();
+            anchors.sync(&ink.borrow().strokes);
+            if let Some(delta) = delta {
+                capture.record(buffer, &anchors, delta);
+            } else {
+                capture.begin(buffer, &anchors);
+            }
+        }
+    }
+
+    fn finish(&self, buffer: &gtk::TextBuffer, grouped: bool) {
+        let edit = {
+            let mut capture = self.capture.borrow_mut();
+            if capture.suspended || (!grouped && capture.grouped) {
+                return;
+            }
+            let Some(anchors) = self.anchors.upgrade() else {
+                return;
+            };
+            let anchors = anchors.borrow();
+            capture.finish(buffer, &anchors)
+        };
+        if let (Some(edit), Some(history)) = (edit, self.history.upgrade()) {
+            history.borrow_mut().record_text(edit);
+            self.changed.emit();
+        }
+    }
+
+    fn install(self: &Rc<Self>, buffer: &gtk::TextBuffer) {
+        let recorder = Rc::clone(self);
+        buffer.connect_begin_user_action(move |buffer| recorder.before_edit(buffer, None));
+
+        let recorder = Rc::clone(self);
+        buffer.connect_insert_text(move |buffer, iter, text| {
+            if !text.is_empty() {
+                recorder.before_edit(
+                    buffer,
+                    Some(Delta::Insert {
+                        offset: iter.offset(),
+                        text: text.to_owned(),
+                    }),
+                );
+            }
+        });
+
+        let recorder = Rc::clone(self);
+        buffer.connect_delete_range(move |buffer, start, end| {
+            if start.offset() != end.offset() {
+                recorder.before_edit(
+                    buffer,
+                    Some(Delta::Delete {
+                        offset: start.offset(),
+                        text: buffer.text(start, end, true).to_string(),
+                    }),
+                );
+            }
+        });
+
+        let recorder = Rc::clone(self);
+        buffer.connect_changed(move |buffer| recorder.finish(buffer, false));
+
+        let recorder = Rc::clone(self);
+        buffer.connect_end_user_action(move |buffer| recorder.finish(buffer, true));
+    }
+}
+
 pub struct InkLayer {
     page: gtk::Box,
     canvas: gtk::DrawingArea,
@@ -108,6 +193,7 @@ pub struct InkLayer {
     changed: ChangeSignal,
     anchors: Rc<RefCell<Anchors>>,
     history: Rc<RefCell<History<anchor::Anchor>>>,
+    text_capture: Rc<RefCell<Capture>>,
 }
 
 impl InkLayer {
@@ -116,6 +202,7 @@ impl InkLayer {
         let changed = ChangeSignal::default();
         let layout_pending = Rc::new(Cell::new(false));
         let history = Rc::new(RefCell::new(History::default()));
+        let text_capture = Rc::new(RefCell::new(Capture::default()));
         let adjustment = scroll.vadjustment();
 
         let anchors = Rc::new(RefCell::new(Anchors::new(view, &adjustment)));
@@ -260,16 +347,14 @@ impl InkLayer {
 
         let touch = TouchInput::new(&canvas, &adjustment, &ink, &changed);
 
-        {
-            let ink = Rc::downgrade(&ink);
-            let anchors = Rc::downgrade(&anchors);
-
-            view.buffer().connect_begin_user_action(move |_| {
-                if let (Some(ink), Some(anchors)) = (ink.upgrade(), anchors.upgrade()) {
-                    anchors.borrow_mut().sync(&ink.borrow().strokes);
-                }
-            });
-        }
+        Rc::new(TextRecorder {
+            capture: Rc::clone(&text_capture),
+            ink: Rc::downgrade(&ink),
+            anchors: Rc::downgrade(&anchors),
+            history: Rc::downgrade(&history),
+            changed: changed.clone(),
+        })
+        .install(&view.buffer());
 
         {
             let canvas = canvas.downgrade();
@@ -291,6 +376,7 @@ impl InkLayer {
             changed,
             anchors,
             history,
+            text_capture,
         }
     }
 
@@ -322,12 +408,12 @@ impl InkLayer {
         self.ink.borrow_mut().pen.width = width;
     }
 
-    pub fn undo(&self) {
-        self.step_history(false);
+    pub fn undo(&self, buffer: &gtk::TextBuffer) {
+        self.step_history(buffer, false);
     }
 
-    pub fn redo(&self) {
-        self.step_history(true);
+    pub fn redo(&self, buffer: &gtk::TextBuffer) {
+        self.step_history(buffer, true);
     }
 
     pub fn can_undo(&self) -> bool {
@@ -338,30 +424,54 @@ impl InkLayer {
         self.history.borrow().can_redo()
     }
 
-    fn step_history(&self, redo: bool) {
-        self.touch.reset();
-
-        {
-            let mut ink = self.ink.borrow_mut();
-            let mut anchors = self.anchors.borrow_mut();
-
-            ink.cancel();
-            anchors.sync(&ink.strokes);
-
-            if self
-                .history
-                .borrow_mut()
-                .step(redo, &mut ink.strokes, anchors.marks_mut())
-            {
-                ink.modified = true;
-            }
+    fn step_history(&self, buffer: &gtk::TextBuffer, redo: bool) {
+        if self.has_active_stroke() || self.text_capture.borrow().grouped {
+            return;
         }
-
+        let Some(action) = self.history.borrow_mut().take(redo) else {
+            return;
+        };
+        self.text_capture.borrow_mut().suspended = true;
+        let inverse = match action {
+            Action::Ink(edit) => {
+                self.touch.reset();
+                let mut ink = self.ink.borrow_mut();
+                let mut anchors = self.anchors.borrow_mut();
+                anchors.sync(&ink.strokes);
+                let inverse = edit.apply_with(
+                    &mut ink.strokes,
+                    anchors.marks_mut(),
+                    anchor::Anchor::freeze,
+                    anchor::Anchor::thaw,
+                );
+                ink.modified = true;
+                Action::Ink(inverse)
+            }
+            Action::Text(edit) => {
+                // The text signals run synchronously. Capture is suspended and
+                // no history borrow is held while replaying the transaction.
+                edit.apply(buffer, &mut self.anchors.borrow_mut(), redo);
+                buffer.set_modified(true);
+                self.refresh_visible_after_layout();
+                Action::Text(edit)
+            }
+        };
+        self.text_capture.borrow_mut().suspended = false;
+        self.history.borrow_mut().finish(redo, inverse);
         self.canvas.queue_draw();
         self.changed.emit();
     }
 
+    pub fn replace_text(&self, buffer: &gtk::TextBuffer, text: &str) {
+        self.history.borrow_mut().clear();
+        *self.text_capture.borrow_mut() = Capture::default();
+        self.text_capture.borrow_mut().suspended = true;
+        buffer.set_text(text);
+        self.text_capture.borrow_mut().suspended = false;
+    }
+
     pub fn clear(&self) {
+        *self.text_capture.borrow_mut() = Capture::default();
         self.history.borrow_mut().clear();
         self.anchors.borrow_mut().clear();
         self.touch.reset();
@@ -462,6 +572,7 @@ impl InkLayer {
     }
 
     pub fn load(&self, strokes: Vec<Stroke>, records: Option<Vec<storage::AnchorRecord>>) {
+        *self.text_capture.borrow_mut() = Capture::default();
         self.history.borrow_mut().clear();
         self.anchors.borrow_mut().clear();
         self.touch.reset();
@@ -516,8 +627,12 @@ impl InkLayer {
                     let indices = ink.erase_indices(&offsets);
 
                     if !indices.is_empty() {
-                        let inverse =
-                            Edit::Remove(indices).apply(&mut ink.strokes, anchors.marks_mut());
+                        let inverse = Edit::Remove(indices).apply_with(
+                            &mut ink.strokes,
+                            anchors.marks_mut(),
+                            anchor::Anchor::freeze,
+                            anchor::Anchor::thaw,
+                        );
 
                         history.record(inverse);
                         ink.modified = true;

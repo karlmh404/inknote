@@ -7,6 +7,26 @@ use gtk::prelude::*;
 pub(super) struct Anchor {
     mark: gtk::TextMark,
     original_y: f64,
+    frozen_offset: Option<i32>,
+}
+
+impl Anchor {
+    // Marks of strokes held in undo/redo history must not drift when
+    // earlier text edits are replayed. Restore their original offset when
+    // the stroke returns to the document.
+    pub(super) fn freeze(&mut self) {
+        if let Some(buffer) = self.mark.buffer() {
+            self.frozen_offset = Some(buffer.iter_at_mark(&self.mark).offset());
+        }
+    }
+
+    pub(super) fn thaw(&mut self) {
+        if let Some(offset) = self.frozen_offset.take()
+            && let Some(buffer) = self.mark.buffer()
+        {
+            buffer.move_mark(&self.mark, &buffer.iter_at_offset(offset));
+        }
+    }
 }
 
 impl Drop for Anchor {
@@ -54,7 +74,11 @@ impl Anchors {
 
             let mark = buffer.create_mark(None, &iter, false);
 
-            self.marks.push(Anchor { mark, original_y });
+            self.marks.push(Anchor {
+                mark,
+                original_y,
+                frozen_offset: None,
+            });
         }
     }
 
@@ -114,7 +138,30 @@ impl Anchors {
             self.marks.push(Anchor {
                 mark,
                 original_y: record.reference_y,
+                frozen_offset: None,
             });
+        }
+    }
+
+    pub(super) fn positions(&self) -> Vec<i32> {
+        let Some(view) = self.view.upgrade() else {
+            return Vec::new();
+        };
+        let buffer = view.buffer();
+        self.marks
+            .iter()
+            .map(|anchor| buffer.iter_at_mark(&anchor.mark).offset())
+            .collect()
+    }
+
+    pub(super) fn restore_positions(&mut self, offsets: &[i32]) {
+        let Some(view) = self.view.upgrade() else {
+            return;
+        };
+        let buffer = view.buffer();
+        debug_assert_eq!(self.marks.len(), offsets.len());
+        for (anchor, &offset) in self.marks.iter().zip(offsets) {
+            buffer.move_mark(&anchor.mark, &buffer.iter_at_offset(offset));
         }
     }
 

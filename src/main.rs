@@ -33,9 +33,7 @@ impl Editor {
     fn new_note(&self) {
         self.ink.clear();
 
-        self.buffer.begin_irreversible_action();
-        self.buffer.set_text("");
-        self.buffer.end_irreversible_action();
+        self.ink.replace_text(self.buffer.upcast_ref(), "");
 
         self.recovered_from.borrow_mut().take();
         self.autosave_baseline.borrow_mut().take();
@@ -423,9 +421,8 @@ impl Editor {
 
         self.new_note();
 
-        self.buffer.begin_irreversible_action();
-        self.buffer.set_text(&draft.markdown);
-        self.buffer.end_irreversible_action();
+        self.ink
+            .replace_text(self.buffer.upcast_ref(), &draft.markdown);
 
         self.ink.load(draft.strokes, Some(draft.anchors));
         self.ink.refresh_after_layout();
@@ -571,9 +568,7 @@ impl Editor {
             Ok(note) => {
                 self.recovered_from.borrow_mut().take();
                 let text = note.markdown;
-                self.buffer.begin_irreversible_action();
-                self.buffer.set_text(&text);
-                self.buffer.end_irreversible_action();
+                self.ink.replace_text(self.buffer.upcast_ref(), &text);
                 self.ink.load(note.strokes, note.anchors);
                 self.ink.refresh_after_layout();
 
@@ -759,7 +754,7 @@ fn build_ui(app: &gtk::Application) {
         buffer.set_language(Some(&language));
     }
 
-    buffer.set_enable_undo(true);
+    buffer.set_enable_undo(false);
 
     let view = sourceview5::View::with_buffer(&buffer);
 
@@ -794,9 +789,7 @@ fn build_ui(app: &gtk::Application) {
 
     let type_button = gtk::ToggleButton::with_label("Type");
 
-    let undo_ink_button = gtk::Button::with_label("Undo ink");
-
-    undo_ink_button.set_tooltip_text(Some("Undo the last drawing or eraser action."));
+    let undo_ink_button = gtk::Button::with_label("Undo");
 
     ui::decorate_tool(&type_button, "Type", ui::ToolIcon::Type);
 
@@ -814,17 +807,15 @@ fn build_ui(app: &gtk::Application) {
 
     header.pack_start(&sidebar_button);
     header.pack_start(&open_button);
-    let redo_ink_button = gtk::Button::with_label("Redo ink");
-
-    redo_ink_button.set_tooltip_text(Some("Redo the last undone drawing action."));
+    let redo_ink_button = gtk::Button::with_label("Redo");
 
     ui::decorate_tool(&undo_ink_button, "Undo", ui::ToolIcon::Undo);
 
     ui::decorate_tool(&redo_ink_button, "Redo", ui::ToolIcon::Redo);
 
-    undo_ink_button.set_tooltip_text(Some("Undo the last drawing or eraser action"));
+    undo_ink_button.set_tooltip_text(Some("Undo the last text or drawing edit (Ctrl+Z)"));
 
-    redo_ink_button.set_tooltip_text(Some("Redo the last undone drawing action"));
+    redo_ink_button.set_tooltip_text(Some("Redo the last undone edit (Ctrl+Shift+Z)"));
 
     undo_ink_button.set_sensitive(false);
     redo_ink_button.set_sensitive(false);
@@ -998,7 +989,7 @@ fn build_ui(app: &gtk::Application) {
         let editor = Rc::clone(&editor);
 
         undo_ink_button.connect_clicked(move |_| {
-            editor.ink.undo();
+            editor.ink.undo(editor.buffer.upcast_ref());
         });
     }
 
@@ -1006,8 +997,45 @@ fn build_ui(app: &gtk::Application) {
         let editor = Rc::clone(&editor);
 
         redo_ink_button.connect_clicked(move |_| {
-            editor.ink.redo();
+            editor.ink.redo(editor.buffer.upcast_ref());
         });
+    }
+
+    {
+        let weak = Rc::downgrade(&editor);
+        let window_ref = window.downgrade();
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            use gtk::gdk::{Key, ModifierType};
+
+            if !modifiers.contains(ModifierType::CONTROL_MASK)
+                || modifiers.intersects(ModifierType::ALT_MASK | ModifierType::SUPER_MASK)
+            {
+                return glib::Propagation::Proceed;
+            }
+            let redo = match key {
+                Key::z | Key::Z => modifiers.contains(ModifierType::SHIFT_MASK),
+                Key::y | Key::Y => true,
+                _ => return glib::Propagation::Proceed,
+            };
+            // Notebook search and rename fields retain their own text undo.
+            if let Some(window) = window_ref.upgrade()
+                && let Some(focus) = gtk::prelude::RootExt::focus(&window)
+                && focus.is::<gtk::Editable>()
+            {
+                return glib::Propagation::Proceed;
+            }
+            if let Some(editor) = weak.upgrade() {
+                if redo {
+                    editor.ink.redo(editor.buffer.upcast_ref());
+                } else {
+                    editor.ink.undo(editor.buffer.upcast_ref());
+                }
+            }
+            glib::Propagation::Stop
+        });
+        window.add_controller(keys);
     }
 
     {
