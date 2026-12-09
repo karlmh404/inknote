@@ -236,9 +236,15 @@ impl InkLayer {
 
             let layout_pending = Rc::clone(&layout_pending);
 
-            canvas.set_draw_func(move |_, cr, _, _| {
+            let weak_view = view.downgrade();
+
+            canvas.set_draw_func(move |canvas, cr, _, _| {
                 if layout_pending.get() {
                     return;
+                }
+
+                if let Some(view) = weak_view.upgrade() {
+                    crate::ui::draw_task_checkboxes(&view, canvas, cr);
                 }
 
                 cr.translate(0.0, -adjustment.value());

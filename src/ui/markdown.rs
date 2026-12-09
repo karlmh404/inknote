@@ -88,6 +88,53 @@ fn character_range(offsets: &[usize], range: &Range<usize>) -> Option<Range<i32>
     Some(i32::try_from(start).ok()?..i32::try_from(end).ok()?)
 }
 
+const TASK_GUTTER: i32 = 26;
+const TASK_INDENT: i32 = 20;
+const MAX_TASK_DEPTH: usize = 8;
+
+fn task_line_start(text: &str, marker: usize) -> usize {
+    text.get(..marker)
+        .and_then(|before| before.rfind('\n'))
+        .map_or(0, |index| index + 1)
+}
+
+fn task_depth(text: &str, marker: usize) -> usize {
+    let Some(prefix) = text.get(task_line_start(text, marker)..marker) else {
+        return 0;
+    };
+
+    let mut columns = 0usize;
+
+    for character in prefix.chars() {
+        match character {
+            ' ' => columns += 1,
+            '\t' => columns += 4 - columns % 4,
+            _ => break,
+        }
+    }
+
+    (columns / 2).min(MAX_TASK_DEPTH)
+}
+
+fn task_prefix_start(text: &str, marker_start: usize) -> usize {
+    let Some(before) = text.get(..marker_start) else {
+        return marker_start;
+    };
+
+    let line = before.rsplit('\n').next().unwrap_or("");
+
+    let prefix = line.trim_start_matches([' ', '\t']);
+
+    if matches!(prefix.as_bytes().first(), Some(b'-' | b'*' | b'+'))
+        && prefix.len() > 1
+        && prefix[1..].chars().all(|c| matches!(c, ' ' | '\t'))
+    {
+        marker_start - prefix.len()
+    } else {
+        marker_start
+    }
+}
+
 fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 8] {
     let tags = [
         gtk::TextTag::builder()
@@ -123,8 +170,7 @@ fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 8] {
             .build(),
         gtk::TextTag::builder()
             .name("ink-md-task")
-            .family("monospace")
-            .weight(700)
+            .invisible(true)
             .build(),
     ];
 
@@ -318,48 +364,196 @@ fn toggle_value(marker: &str) -> Option<&'static str> {
     }
 }
 
+struct TaskBox {
+    offset: i32,
+    checked: bool,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+fn visit_visible_tasks(
+    view: &sourceview5::View,
+    tag: &gtk::TextTag,
+    mut visit: impl FnMut(TaskBox),
+) {
+    let buffer = view.buffer();
+    let visible = view.visible_rect();
+
+    let (mut start, _) = view.line_at_y(visible.y());
+
+    start.set_line_offset(0);
+
+    let (last, _) = view.line_at_y(visible.y() + visible.height());
+
+    loop {
+        if !start.has_tag(tag) && !start.forward_to_tag_toggle(Some(tag)) {
+            break;
+        }
+
+        if start.is_end() || start.line() > last.line() {
+            break;
+        }
+
+        let mut end = start;
+        end.forward_to_tag_toggle(Some(tag));
+
+        if end.offset() <= start.offset() {
+            break;
+        }
+
+        let offset = end.offset() - 3;
+
+        if offset >= start.offset() {
+            let marker = buffer.text(&buffer.iter_at_offset(offset), &end, true);
+
+            if toggle_value(marker.as_str()).is_some() {
+                let mut line_start = start;
+                line_start.set_line_offset(0);
+
+                let marker_start = buffer.iter_at_offset(offset);
+
+                let prefix = buffer.text(&line_start, &marker_start, true);
+
+                let depth = task_depth(prefix.as_str(), prefix.len());
+
+                // Use the reserved margin, not hidden glyph positions.
+                let gutter_x = view.left_margin() + TASK_INDENT * depth as i32;
+
+                // Find the actual visible task text.
+                let mut body = end;
+
+                while !body.is_end() && !body.ends_line() && matches!(body.char(), ' ' | '\t') {
+                    if !body.forward_char() {
+                        break;
+                    }
+                }
+
+                let first = view.iter_location(&body);
+
+                let (x, y) =
+                    view.buffer_to_window_coords(gtk::TextWindowType::Widget, gutter_x, first.y());
+
+                visit(TaskBox {
+                    offset,
+                    checked: marker.as_str() != "[ ]",
+                    x: f64::from(x),
+                    y: f64::from(y),
+                    width: 18.0,
+                    height: f64::from(first.height()),
+                });
+            }
+        }
+
+        start = end;
+    }
+}
+
+fn rounded_square(cr: &gtk::cairo::Context, x: f64, y: f64, size: f64) {
+    use std::f64::consts::PI;
+
+    let r = 3.5;
+
+    cr.new_path();
+
+    cr.arc(x + size - r, y + r, r, -PI / 2.0, 0.0);
+
+    cr.arc(x + size - r, y + size - r, r, 0.0, PI / 2.0);
+
+    cr.arc(x + r, y + size - r, r, PI / 2.0, PI);
+
+    cr.arc(x + r, y + r, r, PI, 3.0 * PI / 2.0);
+
+    cr.close_path();
+}
+
+pub(crate) fn draw_task_checkboxes(
+    view: &sourceview5::View,
+    canvas: &gtk::DrawingArea,
+    cr: &gtk::cairo::Context,
+) {
+    let Some(tag) = view.buffer().tag_table().lookup("ink-md-task") else {
+        return;
+    };
+
+    let Some(origin) = view.compute_point(canvas, &gtk::graphene::Point::new(0.0, 0.0)) else {
+        return;
+    };
+
+    if cr.save().is_err() {
+        return;
+    }
+
+    cr.translate(f64::from(origin.x()), f64::from(origin.y()));
+
+    let color = view.color();
+
+    visit_visible_tasks(view, &tag, |item| {
+        let size = 18.0;
+
+        let x = item.x + 2.0;
+        let y = item.y + (item.height - size) / 2.0;
+
+        rounded_square(cr, x, y, size);
+
+        if item.checked {
+            // Teal checked state.
+            cr.set_source_rgb(0.20, 0.48, 0.43);
+            let _ = cr.fill();
+
+            // White checkmark.
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            cr.set_line_width(2.0);
+            cr.set_line_cap(gtk::cairo::LineCap::Round);
+            cr.set_line_join(gtk::cairo::LineJoin::Round);
+
+            cr.move_to(x + 4.0, y + 9.0);
+            cr.line_to(x + 7.5, y + 12.5);
+            cr.line_to(x + 14.0, y + 5.5);
+
+            let _ = cr.stroke();
+        } else {
+            // Follow the current light/dark theme.
+            cr.set_source_rgba(
+                f64::from(color.red()),
+                f64::from(color.green()),
+                f64::from(color.blue()),
+                0.65,
+            );
+
+            cr.set_line_width(1.5);
+            let _ = cr.stroke();
+        }
+    });
+
+    let _ = cr.restore();
+}
+
 fn task_at_position(view: &sourceview5::View, tag: &gtk::TextTag, x: f64, y: f64) -> Option<i32> {
     if !view.is_editable() {
         return None;
     }
 
-    let (x, y) = view.window_to_buffer_coords(
-        gtk::TextWindowType::Widget,
-        x.round() as i32,
-        y.round() as i32,
-    );
+    let mut best: Option<(i32, f64)> = None;
 
-    let (iter, _) = view.iter_at_position(x, y)?;
+    visit_visible_tasks(view, tag, |item| {
+        let center_y = item.y + item.height / 2.0;
+        let distance = (y - center_y).abs();
 
-    // Only parser-recognized task markers are interactive.
-    if !iter.has_tag(tag) {
-        return None;
-    }
+        // Larger touch area than the visible square.
+        let half_height = (item.height / 2.0 + 5.0).max(15.0);
 
-    let buffer = view.buffer();
-    let offset = iter.offset();
-
-    // All three characters of [ ] or [x] are tappable.
-    for start in offset.saturating_sub(2).max(0)..=offset {
-        if start + 3 > buffer.char_count() {
-            continue;
+        if x >= item.x - 8.0
+            && x <= item.x + item.width + 7.0
+            && distance <= half_height
+            && best.is_none_or(|(_, previous)| distance < previous)
+        {
+            best = Some((item.offset, distance));
         }
+    });
 
-        let first = buffer.iter_at_offset(start);
-        let last = buffer.iter_at_offset(start + 3);
-
-        if !first.has_tag(tag) {
-            continue;
-        }
-
-        let marker = buffer.text(&first, &last, true);
-
-        if toggle_value(marker.as_str()).is_some() {
-            return Some(start);
-        }
-    }
-
-    None
+    best.map(|(offset, _)| offset)
 }
 
 fn toggle_task(buffer: &gtk::TextBuffer, offset: i32) -> bool {
@@ -428,7 +622,7 @@ fn install_task_interaction(view: &sourceview5::View, tag: &gtk::TextTag) {
             };
 
             // Do not toggle when the finger has moved.
-            if (x - start_x).hypot(y - start_y) > 10.0 {
+            if (x - start_x).hypot(y - start_y) > 14.0 {
                 return;
             }
 
@@ -457,6 +651,21 @@ pub(crate) fn install(
     }
 
     let tags = create_tags(&buffer);
+
+    let task_layout: Vec<_> = (0..=MAX_TASK_DEPTH)
+        .map(|depth| {
+            gtk::TextTag::builder()
+                .name(format!("ink-md-task-layout-{depth}"))
+                .left_margin(view.left_margin() + TASK_GUTTER + TASK_INDENT * depth as i32)
+                .pixels_above_lines(6)
+                .pixels_below_lines(6)
+                .build()
+        })
+        .collect();
+
+    for tag in &task_layout {
+        buffer.tag_table().add(tag);
+    }
 
     install_task_interaction(view, &tags[Style::Task as usize]);
 
@@ -499,7 +708,7 @@ pub(crate) fn install(
 
             let changed = *previous.borrow() != spans;
 
-            for tag in &tags {
+            for tag in tags.iter().chain(task_layout.iter()) {
                 buffer.remove_tag(tag, &start, &end);
             }
 
@@ -509,9 +718,39 @@ pub(crate) fn install(
                 let offsets = byte_offsets(text.as_str());
 
                 for span in &spans {
-                    let Some(range) = character_range(&offsets, &span.range) else {
+                    let bytes = if span.style == Style::Task {
+                        let prefix = task_prefix_start(text.as_str(), span.range.start);
+
+                        let first = if prefix < span.range.start {
+                            task_line_start(text.as_str(), span.range.start)
+                        } else {
+                            prefix
+                        };
+
+                        first..span.range.end
+                    } else {
+                        span.range.clone()
+                    };
+
+                    let Some(range) = character_range(&offsets, &bytes) else {
                         continue;
                     };
+
+                    if span.style == Style::Task {
+                        let depth = task_depth(text.as_str(), span.range.start);
+
+                        let mut first = buffer.iter_at_offset(range.start);
+
+                        first.set_line_offset(0);
+
+                        let mut last = first;
+
+                        if !last.forward_line() {
+                            last = buffer.end_iter();
+                        }
+
+                        buffer.apply_tag(&task_layout[depth], &first, &last);
+                    }
 
                     let style = match span.style {
                         Style::CodeBlock => Style::Code,
@@ -656,10 +895,72 @@ mod tests {
     }
 
     #[test]
-    fn checkbox_markers_remain_visible() {
+    fn checkbox_markers_remain_in_markdown() {
         assert!(marker_ranges(Style::Task, "[ ]").is_empty());
 
         assert!(marker_ranges(Style::Task, "[x]").is_empty());
+    }
+
+    #[test]
+    fn graphical_tasks_include_unordered_bullets() {
+        for marker in ["-", "*", "+"] {
+            let text = format!("{marker} [ ] Revision");
+            assert_eq!(task_prefix_start(&text, 2), 0);
+        }
+    }
+
+    #[test]
+    fn graphical_tasks_preserve_indentation() {
+        let text = "  - [ ] Nested task";
+
+        assert_eq!(task_prefix_start(text, 4), 2);
+    }
+
+    #[test]
+    fn graphical_tasks_preserve_numbering() {
+        let text = "1. [ ] First task";
+
+        assert_eq!(task_prefix_start(text, 3), 3);
+    }
+
+    #[test]
+    fn graphical_tasks_support_unicode_documents() {
+        let text = "Révision\n- [ ] العربية";
+        let marker = text.find("[ ]").unwrap();
+
+        assert_eq!(task_prefix_start(text, marker), marker - 2,);
+    }
+
+    #[test]
+    fn task_layout_recognizes_nested_levels() {
+        for (text, expected) in [
+            ("- [ ] Task", 0),
+            ("  - [ ] Task", 1),
+            ("    - [ ] Task", 2),
+            ("      - [ ] Task", 3),
+            ("\t- [ ] Task", 2),
+        ] {
+            let marker = text.find("[ ]").unwrap();
+
+            assert_eq!(task_depth(text, marker), expected,);
+        }
+    }
+
+    #[test]
+    fn task_layout_supports_unicode_before_tasks() {
+        let text = "Révision\n  - [ ] العربية";
+        let marker = text.find("[ ]").unwrap();
+
+        assert_eq!(task_depth(text, marker), 1);
+
+        assert_eq!(&text[task_line_start(text, marker)..marker], "  - ",);
+    }
+
+    #[test]
+    fn task_layout_bounds_deep_indentation() {
+        let text = format!("{}- [ ] Task", " ".repeat(100));
+
+        assert_eq!(task_depth(&text, text.find("[ ]").unwrap()), MAX_TASK_DEPTH,);
     }
 
     #[test]

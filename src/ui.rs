@@ -1,6 +1,7 @@
 mod formatting;
 mod markdown;
 
+pub(crate) use markdown::draw_task_checkboxes;
 pub(crate) use markdown::install as install_live_markdown;
 mod icons;
 
