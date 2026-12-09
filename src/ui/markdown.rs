@@ -26,6 +26,8 @@ enum Style {
     Task,
     Rule,
     Link,
+    TableHeader,
+    TableRow,
     CodeBlock,
 }
 
@@ -36,7 +38,8 @@ struct Span {
 }
 
 fn parse(text: &str) -> Vec<Span> {
-    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let options =
+        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES;
 
     let mut spans = Vec::new();
 
@@ -60,6 +63,8 @@ fn parse(text: &str) -> Vec<Span> {
 
             Event::TaskListMarker(_) => Style::Task,
             Event::Rule => Style::Rule,
+            Event::Start(Tag::TableHead) => Style::TableHeader,
+            Event::Start(Tag::TableRow) => Style::TableRow,
             Event::Start(Tag::Link { .. }) => Style::Link,
             Event::Start(Tag::CodeBlock(_)) => Style::CodeBlock,
 
@@ -147,7 +152,7 @@ fn task_prefix_start(text: &str, marker_start: usize) -> usize {
     }
 }
 
-fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 14] {
+fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 16] {
     let tags = [
         gtk::TextTag::builder()
             .name("ink-md-h1")
@@ -210,6 +215,21 @@ fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 14] {
             .name("ink-md-link")
             .underline(gtk::pango::Underline::Single)
             .foreground_rgba(&gtk::gdk::RGBA::new(0.20, 0.52, 0.65, 1.0))
+            .build(),
+        gtk::TextTag::builder()
+            .name("ink-md-table-header")
+            .family("monospace")
+            .weight(700)
+            .paragraph_background_rgba(&gtk::gdk::RGBA::new(0.25, 0.50, 0.45, 0.12))
+            .pixels_above_lines(6)
+            .pixels_below_lines(0)
+            .build(),
+        gtk::TextTag::builder()
+            .name("ink-md-table-row")
+            .family("monospace")
+            .paragraph_background_rgba(&gtk::gdk::RGBA::new(0.45, 0.45, 0.45, 0.035))
+            .pixels_above_lines(6)
+            .pixels_below_lines(0)
             .build(),
     ];
 
@@ -325,7 +345,7 @@ fn marker_ranges(style: Style, text: &str) -> Vec<Range<usize>> {
         Style::Rule => {
             return std::iter::once(0..text.len()).collect();
         }
-        Style::Task | Style::CodeBlock => return Vec::new(),
+        Style::Task | Style::TableHeader | Style::TableRow | Style::CodeBlock => return Vec::new(),
     };
 
     let size = marker.len();
@@ -2031,6 +2051,54 @@ mod tests {
     #[test]
     fn preserves_complex_link_syntax() {
         assert!(marker_ranges(Style::Link, "[Nested [label]](https://example.com)",).is_empty());
+    }
+
+    #[test]
+    fn recognizes_markdown_tables() {
+        let spans = parse(
+            "| Name | Value |\n\
+             | ---- | ----- |\n\
+             | Mass | 85 |\n\
+             | Speed | 14 |\n",
+        );
+
+        assert_eq!(
+            spans
+                .iter()
+                .filter(|span| { span.style == Style::TableHeader })
+                .count(),
+            1,
+        );
+
+        assert_eq!(
+            spans
+                .iter()
+                .filter(|span| { span.style == Style::TableRow })
+                .count(),
+            2,
+        );
+    }
+
+    #[test]
+    fn tables_are_not_parsed_inside_code() {
+        let spans = parse(
+            "```\n\
+             | A | B |\n\
+             | --- | --- |\n\
+             | C | D |\n\
+             ```",
+        );
+
+        assert!(
+            spans
+                .iter()
+                .all(|span| { !matches!(span.style, Style::TableHeader | Style::TableRow) })
+        );
+    }
+
+    #[test]
+    fn table_markers_remain_editable() {
+        assert!(marker_ranges(Style::TableRow, "| Mass | 85 |",).is_empty());
     }
 
     #[test]

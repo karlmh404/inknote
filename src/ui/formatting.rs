@@ -37,6 +37,7 @@ enum Format {
     Block(Block),
     Divider,
     InsertLink,
+    InsertTable,
 }
 
 pub(crate) fn install(workspace: &gtk::Box, view: &gtk::TextView, type_button: &gtk::ToggleButton) {
@@ -44,7 +45,7 @@ pub(crate) fn install(workspace: &gtk::Box, view: &gtk::TextView, type_button: &
 
     toolbar.set_selection_mode(gtk::SelectionMode::None);
     toolbar.set_min_children_per_line(1);
-    toolbar.set_max_children_per_line(13);
+    toolbar.set_max_children_per_line(14);
     toolbar.set_column_spacing(4);
     toolbar.set_row_spacing(2);
     toolbar.set_halign(gtk::Align::Center);
@@ -62,6 +63,7 @@ pub(crate) fn install(workspace: &gtk::Box, view: &gtk::TextView, type_button: &
         ("&lt;/&gt;", "Inline code", Format::Inline("`")),
         ("❝", "Blockquote", Format::Block(Block::Quote)),
         ("―", "Horizontal divider", Format::Divider),
+        ("▦", "Insert table", Format::InsertTable),
         ("↗", "Insert link", Format::InsertLink),
     ];
 
@@ -105,6 +107,9 @@ pub(crate) fn install(workspace: &gtk::Box, view: &gtk::TextView, type_button: &
                 }
                 Format::Divider => {
                     insert_divider(&buffer);
+                }
+                Format::InsertTable => {
+                    insert_table(&buffer);
                 }
                 Format::InsertLink => {
                     insert_link(&buffer);
@@ -464,6 +469,70 @@ pub(super) fn link_message(view: &gtk::TextView, message: &str, detail: &str) {
     dialog.show(parent.as_ref());
 }
 
+fn table_template(columns: usize, rows: usize) -> String {
+    let columns = columns.clamp(1, 8);
+    let rows = rows.clamp(1, 20);
+
+    let mut result = String::new();
+
+    for column in 1..=columns {
+        result.push_str(&format!("| Column {column} "));
+    }
+
+    result.push_str("|\n");
+
+    for _ in 0..columns {
+        result.push_str("| -------- ");
+    }
+
+    result.push_str("|\n");
+
+    for _ in 0..rows {
+        for _ in 0..columns {
+            result.push_str("|          ");
+        }
+
+        result.push_str("|\n");
+    }
+
+    result
+}
+
+fn insert_table(buffer: &gtk::TextBuffer) {
+    let mut position = if let Some((_, end)) = buffer.selection_bounds() {
+        end
+    } else {
+        buffer.iter_at_offset(buffer.cursor_position())
+    };
+
+    if !position.ends_line() {
+        position.forward_to_line_end();
+    }
+
+    let offset = position.offset();
+
+    let prefix = if position.starts_line() { "\n" } else { "\n\n" };
+
+    let table = table_template(3, 3);
+
+    let content = format!("{prefix}{table}\n");
+
+    buffer.begin_user_action();
+
+    buffer.insert(&mut position, &content);
+
+    // Select the first heading for immediate editing.
+
+    let first = offset + prefix.len() as i32 + 2;
+
+    buffer.select_range(
+        &buffer.iter_at_offset(first + 8),
+        &buffer.iter_at_offset(first),
+    );
+
+    buffer.end_user_action();
+}
+
 fn insert_divider(buffer: &gtk::TextBuffer) {
     let mut position = if let Some((_, end)) = buffer.selection_bounds() {
         end
@@ -714,6 +783,27 @@ mod tests {
         assert_eq!(link_at_offset(text, 8), Some("https://example.com".into()),);
 
         assert_eq!(link_at_offset(text, 0), None);
+    }
+
+    #[test]
+    fn generates_markdown_table() {
+        let table = table_template(3, 3);
+        let lines: Vec<_> = table.lines().collect();
+
+        assert_eq!(lines.len(), 5);
+
+        for line in lines {
+            assert_eq!(line.matches('|').count(), 4);
+        }
+    }
+
+    #[test]
+    fn table_dimensions_are_bounded() {
+        let table = table_template(100, 100);
+
+        assert_eq!(table.lines().count(), 22);
+
+        assert_eq!(table.lines().next().unwrap().matches('|').count(), 9,);
     }
 
     #[test]
