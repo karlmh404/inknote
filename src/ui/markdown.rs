@@ -25,6 +25,7 @@ enum Style {
     Code,
     Task,
     Rule,
+    Link,
     CodeBlock,
 }
 
@@ -59,6 +60,7 @@ fn parse(text: &str) -> Vec<Span> {
 
             Event::TaskListMarker(_) => Style::Task,
             Event::Rule => Style::Rule,
+            Event::Start(Tag::Link { .. }) => Style::Link,
             Event::Start(Tag::CodeBlock(_)) => Style::CodeBlock,
 
             _ => continue,
@@ -145,7 +147,7 @@ fn task_prefix_start(text: &str, marker_start: usize) -> usize {
     }
 }
 
-fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 13] {
+fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 14] {
     let tags = [
         gtk::TextTag::builder()
             .name("ink-md-h1")
@@ -203,6 +205,11 @@ fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 13] {
             .name("ink-md-rule")
             .pixels_above_lines(12)
             .pixels_below_lines(0)
+            .build(),
+        gtk::TextTag::builder()
+            .name("ink-md-link")
+            .underline(gtk::pango::Underline::Single)
+            .foreground_rgba(&gtk::gdk::RGBA::new(0.20, 0.52, 0.65, 1.0))
             .build(),
     ];
 
@@ -291,6 +298,28 @@ fn marker_ranges(style: Style, text: &str) -> Vec<Range<usize>> {
             }
 
             &text[..opening]
+        }
+
+        Style::Link => {
+            if !text.starts_with('[') || !text.ends_with(')') {
+                return Vec::new();
+            }
+
+            let Some(separator) = text.find("](") else {
+                return Vec::new();
+            };
+
+            if separator <= 1 {
+                return Vec::new();
+            }
+
+            let label = &text[1..separator];
+
+            if label.contains(['[', ']', '\\']) {
+                return Vec::new();
+            }
+
+            return vec![0..1, separator..text.len()];
         }
 
         Style::Rule => {
@@ -803,12 +832,422 @@ fn draw_horizontal_rules(
     let _ = cr.restore();
 }
 
+#[derive(Clone, Debug)]
+struct LinkTarget {
+    offset: i32,
+    left: f64,
+    right: f64,
+    top: f64,
+    bottom: f64,
+    pencil: bool,
+}
+
+fn visible_link_targets(view: &gtk::TextView) -> Vec<LinkTarget> {
+    if !view.is_editable() {
+        return Vec::new();
+    }
+
+    let buffer = view.buffer();
+
+    let Some(tag) = buffer.tag_table().lookup("ink-md-link") else {
+        return Vec::new();
+    };
+
+    let Some(hidden) = buffer.tag_table().lookup("ink-md-hidden") else {
+        return Vec::new();
+    };
+
+    let visible = view.visible_rect();
+
+    let (mut start, _) = view.line_at_y(visible.y());
+    start.set_line_offset(0);
+
+    let (last, _) = view.line_at_y(visible.y() + visible.height());
+
+    let mut targets = Vec::new();
+
+    while !start.is_end() {
+        if !start.has_tag(&tag) && !start.forward_to_tag_toggle(Some(&tag)) {
+            break;
+        }
+
+        if start.is_end() || start.line() > last.line() {
+            break;
+        }
+
+        let mut end = start;
+
+        if !end.forward_to_tag_toggle(Some(&tag)) {
+            end = buffer.end_iter();
+        }
+
+        if end.offset() <= start.offset() {
+            break;
+        }
+
+        // Raw Markdown on the active editing line
+        // must remain ordinary editable text.
+        if start.has_tag(&hidden) {
+            let raw = buffer.text(&start, &end, true);
+
+            if let Some(separator) = raw.find("](")
+                && raw.starts_with('[')
+                && separator > 1
+            {
+                let label_end = start.offset() + raw[..separator].chars().count() as i32;
+
+                let first_offset = start.offset() + 1;
+
+                let mut row: Option<LinkTarget> = None;
+
+                // Measure only actual visible label characters.
+                for offset in first_offset..label_end {
+                    let iter = buffer.iter_at_offset(offset);
+
+                    if iter.has_tag(&hidden) {
+                        continue;
+                    }
+
+                    let rect = view.iter_location(&iter);
+
+                    if rect.width() == 0 {
+                        continue;
+                    }
+
+                    let (x, y) = view.buffer_to_window_coords(
+                        gtk::TextWindowType::Widget,
+                        rect.x(),
+                        rect.y(),
+                    );
+
+                    let left = f64::from(x.min(x + rect.width()));
+
+                    let right = f64::from(x.max(x + rect.width()));
+
+                    let top = f64::from(y);
+                    let bottom = top + f64::from(rect.height());
+
+                    if let Some(current) = row.as_mut()
+                        && (current.top - top).abs() < 3.0
+                    {
+                        current.left = current.left.min(left);
+                        current.right = current.right.max(right);
+                        current.bottom = current.bottom.max(bottom);
+                    } else {
+                        if let Some(previous) = row.take() {
+                            targets.push(previous);
+                        }
+
+                        row = Some(LinkTarget {
+                            offset: first_offset,
+                            left,
+                            right,
+                            top,
+                            bottom,
+                            pencil: false,
+                        });
+                    }
+                }
+
+                if let Some(mut item) = row.take() {
+                    // Show an adjacent pencil only when there
+                    // is sufficient free space after the link.
+
+                    let mut line_end = end;
+
+                    if !line_end.ends_line() {
+                        line_end.forward_to_line_end();
+                    }
+
+                    let remaining = buffer.text(&end, &line_end, true);
+
+                    let (right_edge, _) = view.buffer_to_window_coords(
+                        gtk::TextWindowType::Widget,
+                        visible.x() + visible.width() - view.right_margin(),
+                        visible.y(),
+                    );
+
+                    item.pencil =
+                        remaining.trim().is_empty() && item.right + 44.0 <= f64::from(right_edge);
+
+                    targets.push(item);
+                }
+            }
+        }
+
+        start = end;
+    }
+
+    targets
+}
+
+fn draw_link_pencils(view: &gtk::TextView, canvas: &gtk::DrawingArea, cr: &gtk::cairo::Context) {
+    if !view.is_editable() {
+        return;
+    }
+
+    let Some(origin) = view.compute_point(canvas, &gtk::graphene::Point::new(0.0, 0.0)) else {
+        return;
+    };
+
+    if cr.save().is_err() {
+        return;
+    }
+
+    cr.translate(f64::from(origin.x()), f64::from(origin.y()));
+
+    let color = view.color();
+
+    cr.set_source_rgba(
+        f64::from(color.red()),
+        f64::from(color.green()),
+        f64::from(color.blue()),
+        0.60,
+    );
+
+    cr.set_line_width(1.4);
+    cr.set_line_join(gtk::cairo::LineJoin::Round);
+    cr.set_line_cap(gtk::cairo::LineCap::Round);
+
+    for item in visible_link_targets(view) {
+        if !item.pencil {
+            continue;
+        }
+
+        let x = item.right + 15.0;
+        let y = (item.top + item.bottom) / 2.0 - 6.0;
+
+        // Small outlined pencil.
+        cr.new_path();
+        cr.move_to(x, y + 9.0);
+        cr.line_to(x + 8.0, y + 1.0);
+        cr.line_to(x + 11.0, y + 4.0);
+        cr.line_to(x + 3.0, y + 12.0);
+        cr.line_to(x - 1.0, y + 13.0);
+        cr.close_path();
+
+        cr.move_to(x + 6.0, y + 3.0);
+        cr.line_to(x + 9.0, y + 6.0);
+
+        let _ = cr.stroke();
+    }
+
+    let _ = cr.restore();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkAction {
+    Open,
+    Edit,
+}
+
+fn link_hit(view: &gtk::TextView, x: f64, y: f64) -> Option<(i32, LinkAction)> {
+    for item in visible_link_targets(view) {
+        if y < item.top - 3.0 || y > item.bottom + 3.0 {
+            continue;
+        }
+
+        if item.pencil && x >= item.right + 5.0 && x <= item.right + 44.0 {
+            return Some((item.offset, LinkAction::Edit));
+        }
+
+        if x >= item.left && x <= item.right {
+            return Some((item.offset, LinkAction::Open));
+        }
+    }
+
+    None
+}
+
+fn url_at_character(buffer: &gtk::TextBuffer, offset: i32) -> Option<String> {
+    if !(0..buffer.char_count()).contains(&offset) || buffer.char_count() > MAX_BYTES as i32 {
+        return None;
+    }
+
+    let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+
+    if text.len() > MAX_BYTES {
+        return None;
+    }
+
+    let prefix = buffer.text(&buffer.start_iter(), &buffer.iter_at_offset(offset), true);
+
+    super::formatting::link_at_offset(text.as_str(), prefix.len())
+}
+
+fn launch_web_link(view: &gtk::TextView, url: &str) {
+    if !super::formatting::allowed_web_url(url) {
+        return;
+    }
+
+    if let Err(error) =
+        gtk::gio::AppInfo::launch_default_for_uri(url, gtk::gio::AppLaunchContext::NONE)
+    {
+        super::formatting::link_message(view, "Cannot open link", &error.to_string());
+    }
+}
+
+fn edit_link(view: &gtk::TextView, offset: i32) {
+    let buffer = view.buffer();
+
+    if (0..buffer.char_count()).contains(&offset) {
+        buffer.place_cursor(&buffer.iter_at_offset(offset));
+
+        view.grab_focus();
+    }
+}
+
+fn show_link_menu(view: &gtk::TextView, offset: i32, url: String, x: f64, y: f64) {
+    let popup = gtk::Popover::new();
+
+    popup.set_parent(view);
+
+    popup.set_pointing_to(Some(&gtk::gdk::Rectangle::new(
+        x.round() as i32,
+        y.round() as i32,
+        1,
+        1,
+    )));
+
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
+
+    content.set_margin_top(6);
+    content.set_margin_bottom(6);
+    content.set_margin_start(6);
+    content.set_margin_end(6);
+
+    for (index, label) in ["Open link", "Edit link", "Copy URL"]
+        .into_iter()
+        .enumerate()
+    {
+        let button = gtk::Button::with_label(label);
+
+        button.set_size_request(150, 44);
+        button.add_css_class("flat");
+
+        let weak_view = view.downgrade();
+        let weak_popup = popup.downgrade();
+        let url = url.clone();
+
+        button.connect_clicked(move |_| {
+            if let Some(popup) = weak_popup.upgrade() {
+                popup.popdown();
+            }
+
+            let Some(view) = weak_view.upgrade() else {
+                return;
+            };
+
+            match index {
+                0 => launch_web_link(&view, &url),
+                1 => {
+                    // Verify that the link still exists.
+                    if url_at_character(&view.buffer(), offset).as_deref() == Some(url.as_str()) {
+                        edit_link(&view, offset);
+                    }
+                }
+                2 => view.clipboard().set_text(&url),
+                _ => {}
+            }
+        });
+
+        content.append(&button);
+    }
+
+    popup.set_child(Some(&content));
+
+    popup.connect_closed(|popup| {
+        popup.unparent();
+    });
+
+    popup.popup();
+}
+
+fn install_link_interaction(view: &gtk::TextView) {
+    use std::time::{Duration, Instant};
+
+    let click = gtk::GestureClick::new();
+
+    click.set_button(1);
+
+    click.set_propagation_phase(gtk::PropagationPhase::Capture);
+
+    let pressed = Rc::new(Cell::new(None));
+
+    {
+        let weak = view.downgrade();
+        let pressed = Rc::clone(&pressed);
+
+        click.connect_pressed(move |gesture, _, x, y| {
+            pressed.set(None);
+
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+
+            if let Some((offset, action)) = link_hit(&view, x, y) {
+                pressed.set(Some((offset, action, x, y, Instant::now())));
+
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+            }
+        });
+    }
+
+    {
+        let pressed = Rc::clone(&pressed);
+
+        click.connect_stopped(move |_| {
+            pressed.set(None);
+        });
+    }
+
+    {
+        let weak = view.downgrade();
+
+        click.connect_released(move |_, _, x, y| {
+            let Some((offset, action, start_x, start_y, started)) = pressed.take() else {
+                return;
+            };
+
+            if (x - start_x).hypot(y - start_y) > 12.0 {
+                return;
+            }
+
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+
+            if link_hit(&view, x, y) != Some((offset, action)) {
+                return;
+            }
+
+            if action == LinkAction::Edit {
+                edit_link(&view, offset);
+                return;
+            }
+
+            let Some(url) = url_at_character(&view.buffer(), offset) else {
+                return;
+            };
+
+            if started.elapsed() >= Duration::from_millis(450) {
+                show_link_menu(&view, offset, url, x, y);
+            } else {
+                launch_web_link(&view, &url);
+            }
+        });
+    }
+
+    view.add_controller(click);
+}
+
 pub(crate) fn draw_task_checkboxes(
     view: &gtk::TextView,
     canvas: &gtk::DrawingArea,
     cr: &gtk::cairo::Context,
 ) {
     draw_horizontal_rules(view, canvas, cr);
+    draw_link_pencils(view, canvas, cr);
 
     let Some(tag) = view.buffer().tag_table().lookup("ink-md-task") else {
         return;
@@ -1010,6 +1449,7 @@ pub(crate) fn install(
     }
 
     install_task_interaction(view, &tags[Style::Task as usize]);
+    install_link_interaction(view);
 
     let hidden = gtk::TextTag::builder()
         .name("ink-md-hidden")
@@ -1572,6 +2012,25 @@ mod tests {
         let spans = parse("Heading\n---");
 
         assert!(spans.iter().all(|span| span.style != Style::Rule));
+    }
+
+    #[test]
+    fn recognizes_markdown_links() {
+        let spans = parse("[Example](https://example.com)");
+
+        assert!(spans.iter().any(|span| span.style == Style::Link));
+    }
+
+    #[test]
+    fn conceals_simple_link_syntax() {
+        let text = "[Example](https://example.com)";
+
+        assert_eq!(marker_ranges(Style::Link, text), vec![0..1, 8..text.len()],);
+    }
+
+    #[test]
+    fn preserves_complex_link_syntax() {
+        assert!(marker_ranges(Style::Link, "[Nested [label]](https://example.com)",).is_empty());
     }
 
     #[test]

@@ -36,6 +36,7 @@ enum Format {
     Inline(&'static str),
     Block(Block),
     Divider,
+    InsertLink,
 }
 
 pub(crate) fn install(workspace: &gtk::Box, view: &gtk::TextView, type_button: &gtk::ToggleButton) {
@@ -43,7 +44,7 @@ pub(crate) fn install(workspace: &gtk::Box, view: &gtk::TextView, type_button: &
 
     toolbar.set_selection_mode(gtk::SelectionMode::None);
     toolbar.set_min_children_per_line(1);
-    toolbar.set_max_children_per_line(12);
+    toolbar.set_max_children_per_line(13);
     toolbar.set_column_spacing(4);
     toolbar.set_row_spacing(2);
     toolbar.set_halign(gtk::Align::Center);
@@ -61,6 +62,7 @@ pub(crate) fn install(workspace: &gtk::Box, view: &gtk::TextView, type_button: &
         ("&lt;/&gt;", "Inline code", Format::Inline("`")),
         ("❝", "Blockquote", Format::Block(Block::Quote)),
         ("―", "Horizontal divider", Format::Divider),
+        ("↗", "Insert link", Format::InsertLink),
     ];
 
     for (symbol, description, format) in controls {
@@ -69,7 +71,11 @@ pub(crate) fn install(workspace: &gtk::Box, view: &gtk::TextView, type_button: &
         let label = gtk::Label::new(None);
         label.set_markup(symbol);
 
-        button.set_child(Some(&label));
+        if matches!(format, Format::InsertLink) {
+            button.set_icon_name("insert-link-symbolic");
+        } else {
+            button.set_child(Some(&label));
+        }
         button.set_size_request(44, 44);
         button.set_focus_on_click(false);
         button.set_tooltip_text(Some(description));
@@ -99,6 +105,9 @@ pub(crate) fn install(workspace: &gtk::Box, view: &gtk::TextView, type_button: &
                 }
                 Format::Divider => {
                     insert_divider(&buffer);
+                }
+                Format::InsertLink => {
+                    insert_link(&buffer);
                 }
             }
 
@@ -361,6 +370,100 @@ fn install_list_continuation(view: &gtk::TextView) {
     view.add_controller(keys);
 }
 
+fn insert_link(buffer: &gtk::TextBuffer) {
+    const URL: &str = "https://";
+
+    buffer.begin_user_action();
+
+    if let Some((start, end)) = buffer.selection_bounds() {
+        let first = start.offset();
+        let last = end.offset();
+
+        let label = buffer.text(&start, &end, true);
+
+        if label.contains(['\n', '\r', '[', ']', '\\']) {
+            buffer.end_user_action();
+            return;
+        }
+
+        buffer.insert(&mut buffer.iter_at_offset(last), &format!("]({URL})"));
+
+        buffer.insert(&mut buffer.iter_at_offset(first), "[");
+
+        let url_start = last + 3;
+        let url_end = url_start + URL.len() as i32;
+
+        buffer.select_range(
+            &buffer.iter_at_offset(url_end),
+            &buffer.iter_at_offset(url_start),
+        );
+    } else {
+        let position = buffer.cursor_position();
+
+        buffer.insert(
+            &mut buffer.iter_at_offset(position),
+            "[Link text](https://)",
+        );
+
+        buffer.select_range(
+            &buffer.iter_at_offset(position + 10),
+            &buffer.iter_at_offset(position + 1),
+        );
+    }
+
+    buffer.end_user_action();
+}
+
+// Only allow ordinary web URLs to open externally.
+
+pub(super) fn allowed_web_url(url: &str) -> bool {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+
+    let Ok(uri) = gtk::glib::Uri::parse(url, gtk::glib::UriFlags::NONE) else {
+        return false;
+    };
+
+    matches!(uri.scheme().as_str(), "http" | "https")
+        && uri.host().is_some_and(|host| !host.is_empty())
+}
+
+pub(super) fn link_at_offset(text: &str, position: usize) -> Option<String> {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+
+    Parser::new_ext(
+        text,
+        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
+    )
+    .into_offset_iter()
+    .find_map(|(event, range)| {
+        if let Event::Start(Tag::Link { dest_url, .. }) = event
+            && range.start <= position
+            && position < range.end
+            && allowed_web_url(dest_url.as_ref())
+        {
+            return Some(dest_url.into_string());
+        }
+
+        None
+    })
+}
+
+pub(super) fn link_message(view: &gtk::TextView, message: &str, detail: &str) {
+    let dialog = gtk::AlertDialog::builder()
+        .message(message)
+        .detail(detail)
+        .modal(true)
+        .build();
+
+    let parent = view
+        .root()
+        .and_then(|root| root.downcast::<gtk::Window>().ok());
+
+    dialog.show(parent.as_ref());
+}
+
 fn insert_divider(buffer: &gtk::TextBuffer) {
     let mut position = if let Some((_, end)) = buffer.selection_bounds() {
         end
@@ -582,6 +685,35 @@ mod tests {
     fn supports_quote_formatting() {
         assert_eq!(Block::Quote.prefix(0), "> ");
         assert_eq!(prefix_length("> Quoted text"), 2);
+    }
+
+    #[test]
+    fn accepts_web_links() {
+        assert!(allowed_web_url("https://example.com"));
+        assert!(allowed_web_url("http://example.com/page"));
+    }
+
+    #[test]
+    fn rejects_non_web_links() {
+        for url in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,test",
+            "ftp://example.com",
+            "https://",
+            "https://exa mple.com",
+        ] {
+            assert!(!allowed_web_url(url));
+        }
+    }
+
+    #[test]
+    fn finds_link_under_cursor() {
+        let text = "Visit [Example](https://example.com)";
+
+        assert_eq!(link_at_offset(text, 8), Some("https://example.com".into()),);
+
+        assert_eq!(link_at_offset(text, 0), None);
     }
 
     #[test]
