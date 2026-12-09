@@ -38,13 +38,13 @@ impl Drop for Anchor {
 }
 
 pub(super) struct Anchors {
-    view: glib::WeakRef<sourceview5::View>,
+    view: glib::WeakRef<gtk::TextView>,
     adjustment: gtk::Adjustment,
     marks: Vec<Anchor>,
 }
 
 impl Anchors {
-    pub(super) fn new(view: &sourceview5::View, adjustment: &gtk::Adjustment) -> Self {
+    pub(super) fn new(view: &gtk::TextView, adjustment: &gtk::Adjustment) -> Self {
         Self {
             view: view.downgrade(),
             adjustment: adjustment.clone(),

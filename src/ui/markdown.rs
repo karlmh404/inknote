@@ -15,6 +15,10 @@ enum Style {
     Heading1,
     Heading2,
     Heading3,
+    Heading4,
+    Heading5,
+    Heading6,
+    Quote,
     Bold,
     Italic,
     Strike,
@@ -39,9 +43,13 @@ fn parse(text: &str) -> Vec<Span> {
             Event::Start(Tag::Heading { level, .. }) => match level {
                 HeadingLevel::H1 => Style::Heading1,
                 HeadingLevel::H2 => Style::Heading2,
-                _ => Style::Heading3,
+                HeadingLevel::H3 => Style::Heading3,
+                HeadingLevel::H4 => Style::Heading4,
+                HeadingLevel::H5 => Style::Heading5,
+                HeadingLevel::H6 => Style::Heading6,
             },
 
+            Event::Start(Tag::BlockQuote(_)) => Style::Quote,
             Event::Start(Tag::Strong) => Style::Bold,
             Event::Start(Tag::Emphasis) => Style::Italic,
             Event::Start(Tag::Strikethrough) => Style::Strike,
@@ -135,7 +143,7 @@ fn task_prefix_start(text: &str, marker_start: usize) -> usize {
     }
 }
 
-fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 8] {
+fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 12] {
     let tags = [
         gtk::TextTag::builder()
             .name("ink-md-h1")
@@ -153,6 +161,26 @@ fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 8] {
             .scale(1.15)
             .build(),
         gtk::TextTag::builder()
+            .name("ink-md-h4")
+            .weight(600)
+            .scale(1.08)
+            .build(),
+        gtk::TextTag::builder()
+            .name("ink-md-h5")
+            .weight(600)
+            .scale(1.0)
+            .build(),
+        gtk::TextTag::builder()
+            .name("ink-md-h6")
+            .weight(500)
+            .scale(0.95)
+            .build(),
+        gtk::TextTag::builder()
+            .name("ink-md-quote")
+            .style(gtk::pango::Style::Italic)
+            .paragraph_background_rgba(&gtk::gdk::RGBA::new(0.35, 0.50, 0.48, 0.09))
+            .build(),
+        gtk::TextTag::builder()
             .name("ink-md-bold")
             .weight(700)
             .build(),
@@ -168,10 +196,7 @@ fn create_tags(buffer: &gtk::TextBuffer) -> [gtk::TextTag; 8] {
             .name("ink-md-code")
             .family("monospace")
             .build(),
-        gtk::TextTag::builder()
-            .name("ink-md-task")
-            .invisible(true)
-            .build(),
+        gtk::TextTag::builder().name("ink-md-task").build(),
     ];
 
     let table = buffer.tag_table();
@@ -192,7 +217,12 @@ fn marker_ranges(style: Style, text: &str) -> Vec<Range<usize>> {
     }
 
     let marker = match style {
-        Style::Heading1 | Style::Heading2 | Style::Heading3 => {
+        Style::Heading1
+        | Style::Heading2
+        | Style::Heading3
+        | Style::Heading4
+        | Style::Heading5
+        | Style::Heading6 => {
             let count = text.bytes().take_while(|&b| b == b'#').count();
 
             if count == 0
@@ -205,6 +235,21 @@ fn marker_ranges(style: Style, text: &str) -> Vec<Range<usize>> {
             let end = text.len() - text[count..].trim_start_matches([' ', '\t']).len();
 
             if end == text.len() {
+                return Vec::new();
+            }
+
+            return std::iter::once(0..end).collect();
+        }
+
+        Style::Quote => {
+            let Some(rest) = text.strip_prefix('>') else {
+                return Vec::new();
+            };
+
+            let body = rest.trim_start_matches([' ', '\t']);
+            let end = text.len() - body.len();
+
+            if body.is_empty() || body.starts_with('>') {
                 return Vec::new();
             }
 
@@ -262,6 +307,23 @@ fn conceal_ranges(text: &str, spans: &[Span], offsets: &[usize]) -> Vec<Conceal>
     spans
         .iter()
         .filter_map(|span| {
+            if span.style == Style::Task {
+                let prefix = task_prefix_start(text, span.range.start);
+
+                let first = if prefix < span.range.start {
+                    task_line_start(text, span.range.start)
+                } else {
+                    prefix
+                };
+
+                let marker = character_range(offsets, &(first..span.range.end))?;
+
+                return Some(Conceal {
+                    owner: character_range(offsets, &span.range)?,
+                    markers: vec![marker],
+                });
+            }
+
             let content = text.get(span.range.clone())?;
 
             let markers: Vec<_> = marker_ranges(span.style, content)
@@ -312,37 +374,204 @@ fn active_range(buffer: &gtk::TextBuffer) -> Range<i32> {
 
 struct Visibility {
     tag: gtk::TextTag,
+    editing_layout: gtk::TextTag,
     typing: Cell<bool>,
     queued: Cell<bool>,
     candidates: RefCell<Vec<Conceal>>,
     applied: RefCell<Vec<Range<i32>>>,
 }
 
+fn merge_hidden_ranges(mut ranges: Vec<Range<i32>>) -> Vec<Range<i32>> {
+    ranges.retain(|range| range.start < range.end);
+    ranges.sort_unstable_by_key(|range| range.start);
+
+    let mut merged: Vec<Range<i32>> = Vec::new();
+
+    for range in ranges {
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+
+    merged
+}
+
+// Return the portions of base not covered by cuts.
+// Both inputs are sorted, non-overlapping ranges.
+
+fn subtract_hidden_ranges(base: &[Range<i32>], cuts: &[Range<i32>]) -> Vec<Range<i32>> {
+    let mut result = Vec::new();
+    let mut index = 0;
+
+    for range in base {
+        let mut cursor = range.start;
+
+        while index < cuts.len() && cuts[index].end <= cursor {
+            index += 1;
+        }
+
+        while index < cuts.len() && cuts[index].start < range.end {
+            let cut = &cuts[index];
+
+            if cursor < cut.start {
+                result.push(cursor..cut.start.min(range.end));
+            }
+
+            cursor = cursor.max(cut.end);
+
+            if cursor >= range.end {
+                break;
+            }
+
+            index += 1;
+        }
+
+        if cursor < range.end {
+            result.push(cursor..range.end);
+        }
+    }
+
+    result
+}
+
+// Read actual tag positions after text edits.
+// Cached offsets may have moved after insertion
+// or deletion.
+
+fn current_hidden_ranges(buffer: &gtk::TextBuffer, tag: &gtk::TextTag) -> Vec<Range<i32>> {
+    let mut ranges = Vec::new();
+    let mut start = buffer.start_iter();
+
+    while !start.is_end() {
+        if !start.has_tag(tag) && !start.forward_to_tag_toggle(Some(tag)) {
+            break;
+        }
+
+        if start.is_end() {
+            break;
+        }
+
+        let mut end = start;
+
+        if !end.forward_to_tag_toggle(Some(tag)) {
+            end = buffer.end_iter();
+        }
+
+        if end.offset() <= start.offset() {
+            break;
+        }
+
+        ranges.push(start.offset()..end.offset());
+        start = end;
+    }
+
+    ranges
+}
+
 impl Visibility {
+    fn sync_editing_layout(&self, buffer: &gtk::TextBuffer, active: &Range<i32>) -> bool {
+        let mut desired = Vec::new();
+
+        if self.typing.get()
+            && let Some(task) = buffer.tag_table().lookup("ink-md-task")
+        {
+            for range in current_hidden_ranges(buffer, &task) {
+                if range.end <= active.start || range.start >= active.end {
+                    continue;
+                }
+
+                let mut first = buffer.iter_at_offset(range.start);
+
+                first.set_line_offset(0);
+
+                let mut last = first;
+
+                if !last.forward_line() {
+                    last = buffer.end_iter();
+                }
+
+                desired.push(first.offset()..last.offset());
+            }
+        }
+
+        let desired = merge_hidden_ranges(desired);
+
+        let existing = current_hidden_ranges(buffer, &self.editing_layout);
+
+        let remove = subtract_hidden_ranges(&existing, &desired);
+
+        let add = subtract_hidden_ranges(&desired, &existing);
+
+        let changed = !remove.is_empty() || !add.is_empty();
+
+        for range in remove {
+            buffer.remove_tag(
+                &self.editing_layout,
+                &buffer.iter_at_offset(range.start),
+                &buffer.iter_at_offset(range.end),
+            );
+        }
+
+        for range in add {
+            buffer.apply_tag(
+                &self.editing_layout,
+                &buffer.iter_at_offset(range.start),
+                &buffer.iter_at_offset(range.end),
+            );
+        }
+
+        changed
+    }
+
     fn update(&self, buffer: &gtk::TextBuffer, force: bool) -> bool {
         let active = active_range(buffer);
+        let limit = buffer.char_count();
 
-        let ranges: Vec<_> = self
-            .candidates
-            .borrow()
-            .iter()
-            .filter(|item| {
-                !self.typing.get()
-                    || item.owner.end <= active.start
-                    || item.owner.start >= active.end
-            })
-            .flat_map(|item| item.markers.iter().cloned())
-            .collect();
+        let ranges = merge_hidden_ranges(
+            self.candidates
+                .borrow()
+                .iter()
+                .filter(|item| {
+                    !self.typing.get()
+                        || item.owner.end <= active.start
+                        || item.owner.start >= active.end
+                })
+                .flat_map(|item| item.markers.iter().cloned())
+                .map(|range| range.start.clamp(0, limit)..range.end.clamp(0, limit))
+                .collect(),
+        );
 
         let changed = *self.applied.borrow() != ranges;
 
         if !force && !changed {
-            return false;
+            return self.sync_editing_layout(buffer, &active);
         }
 
-        buffer.remove_tag(&self.tag, &buffer.start_iter(), &buffer.end_iter());
+        let existing = current_hidden_ranges(buffer, &self.tag);
 
-        for range in &ranges {
+        let remove = subtract_hidden_ranges(&existing, &ranges);
+
+        let add = subtract_hidden_ranges(&ranges, &existing);
+
+        let modified = !remove.is_empty() || !add.is_empty();
+
+        // Reveal only the ranges that need revealing.
+
+        for range in remove {
+            buffer.remove_tag(
+                &self.tag,
+                &buffer.iter_at_offset(range.start),
+                &buffer.iter_at_offset(range.end),
+            );
+        }
+
+        // Conceal only newly inactive ranges.
+
+        for range in add {
             buffer.apply_tag(
                 &self.tag,
                 &buffer.iter_at_offset(range.start),
@@ -352,7 +581,9 @@ impl Visibility {
 
         self.applied.replace(ranges);
 
-        changed
+        let editing_changed = self.sync_editing_layout(buffer, &active);
+
+        changed || modified || editing_changed
     }
 }
 
@@ -373,12 +604,12 @@ struct TaskBox {
     height: f64,
 }
 
-fn visit_visible_tasks(
-    view: &sourceview5::View,
-    tag: &gtk::TextTag,
-    mut visit: impl FnMut(TaskBox),
-) {
+fn visit_visible_tasks(view: &gtk::TextView, tag: &gtk::TextTag, mut visit: impl FnMut(TaskBox)) {
     let buffer = view.buffer();
+
+    let Some(hidden) = buffer.tag_table().lookup("ink-md-hidden") else {
+        return;
+    };
     let visible = view.visible_rect();
 
     let (mut start, _) = view.line_at_y(visible.y());
@@ -405,7 +636,7 @@ fn visit_visible_tasks(
 
         let offset = end.offset() - 3;
 
-        if offset >= start.offset() {
+        if offset >= start.offset() && buffer.iter_at_offset(offset).has_tag(&hidden) {
             let marker = buffer.text(&buffer.iter_at_offset(offset), &end, true);
 
             if toggle_value(marker.as_str()).is_some() {
@@ -419,9 +650,10 @@ fn visit_visible_tasks(
                 let depth = task_depth(prefix.as_str(), prefix.len());
 
                 // Use the reserved margin, not hidden glyph positions.
+
                 let gutter_x = view.left_margin() + TASK_INDENT * depth as i32;
 
-                // Find the actual visible task text.
+                // Use a normal text position after the marker.
                 let mut body = end;
 
                 while !body.is_end() && !body.ends_line() && matches!(body.char(), ' ' | '\t') {
@@ -430,10 +662,10 @@ fn visit_visible_tasks(
                     }
                 }
 
-                let first = view.iter_location(&body);
+                let rect = view.iter_location(&body);
 
                 let (x, y) =
-                    view.buffer_to_window_coords(gtk::TextWindowType::Widget, gutter_x, first.y());
+                    view.buffer_to_window_coords(gtk::TextWindowType::Widget, gutter_x, rect.y());
 
                 visit(TaskBox {
                     offset,
@@ -441,7 +673,7 @@ fn visit_visible_tasks(
                     x: f64::from(x),
                     y: f64::from(y),
                     width: 18.0,
-                    height: f64::from(first.height()),
+                    height: f64::from(rect.height()),
                 });
             }
         }
@@ -469,7 +701,7 @@ fn rounded_square(cr: &gtk::cairo::Context, x: f64, y: f64, size: f64) {
 }
 
 pub(crate) fn draw_task_checkboxes(
-    view: &sourceview5::View,
+    view: &gtk::TextView,
     canvas: &gtk::DrawingArea,
     cr: &gtk::cairo::Context,
 ) {
@@ -530,7 +762,7 @@ pub(crate) fn draw_task_checkboxes(
     let _ = cr.restore();
 }
 
-fn task_at_position(view: &sourceview5::View, tag: &gtk::TextTag, x: f64, y: f64) -> Option<i32> {
+fn task_at_position(view: &gtk::TextView, tag: &gtk::TextTag, x: f64, y: f64) -> Option<i32> {
     if !view.is_editable() {
         return None;
     }
@@ -584,7 +816,7 @@ fn toggle_task(buffer: &gtk::TextBuffer, offset: i32) -> bool {
     true
 }
 
-fn install_task_interaction(view: &sourceview5::View, tag: &gtk::TextTag) {
+fn install_task_interaction(view: &gtk::TextView, tag: &gtk::TextTag) {
     let click = gtk::GestureClick::new();
 
     click.set_button(1);
@@ -640,10 +872,15 @@ fn install_task_interaction(view: &sourceview5::View, tag: &gtk::TextTag) {
 }
 
 pub(crate) fn install(
-    view: &sourceview5::View,
+    view: &gtk::TextView,
     type_button: &gtk::ToggleButton,
     layout_changed: impl Fn() + 'static,
 ) {
+    // GTK invisible-text hit-testing workaround.
+    let spacing = view.pixels_below_lines();
+    view.set_pixels_above_lines(view.pixels_above_lines() + spacing);
+    view.set_pixels_below_lines(0);
+
     let buffer = view.buffer();
 
     if let Ok(source) = buffer.clone().downcast::<sourceview5::Buffer>() {
@@ -657,8 +894,8 @@ pub(crate) fn install(
             gtk::TextTag::builder()
                 .name(format!("ink-md-task-layout-{depth}"))
                 .left_margin(view.left_margin() + TASK_GUTTER + TASK_INDENT * depth as i32)
-                .pixels_above_lines(6)
-                .pixels_below_lines(6)
+                .pixels_above_lines(12)
+                .pixels_below_lines(0)
                 .build()
         })
         .collect();
@@ -676,8 +913,16 @@ pub(crate) fn install(
 
     buffer.tag_table().add(&hidden);
 
+    let editing_layout = gtk::TextTag::builder()
+        .name("ink-md-task-editing")
+        .left_margin(view.left_margin())
+        .build();
+
+    buffer.tag_table().add(&editing_layout);
+
     let visibility = Rc::new(Visibility {
         tag: hidden,
+        editing_layout,
         typing: Cell::new(type_button.is_active()),
         queued: Cell::new(false),
         candidates: RefCell::new(Vec::new()),
@@ -685,6 +930,7 @@ pub(crate) fn install(
     });
 
     let layout_changed = Rc::new(layout_changed);
+    let refresh_pending = Rc::new(Cell::new(false));
 
     // Reparse only when document text changes.
 
@@ -693,7 +939,7 @@ pub(crate) fn install(
         let notify = Rc::clone(&layout_changed);
         let previous = RefCell::new(Vec::<Span>::new());
 
-        let refresh = move |buffer: &gtk::TextBuffer| {
+        let refresh = Rc::new(move |buffer: &gtk::TextBuffer| {
             let start = buffer.start_iter();
             let end = buffer.end_iter();
 
@@ -776,38 +1022,139 @@ pub(crate) fn install(
             if changed || visibility_changed {
                 notify();
             }
-        };
+        });
 
         refresh(&buffer);
-        buffer.connect_changed(refresh);
-    }
 
-    // Cursor movement does not require another Markdown parse.
+        let pending = Rc::clone(&refresh_pending);
 
-    {
-        let visibility = Rc::clone(&visibility);
-        let notify = Rc::clone(&layout_changed);
-
-        buffer.connect_mark_set(move |buffer, _, mark| {
-            if !matches!(mark.name().as_deref(), Some("insert" | "selection_bound"))
-                || visibility.queued.replace(true)
-            {
+        buffer.connect_changed(move |buffer| {
+            if pending.replace(true) {
                 return;
             }
 
             let weak = buffer.downgrade();
-            let visibility = Rc::clone(&visibility);
-            let notify = Rc::clone(&notify);
+            let pending = Rc::clone(&pending);
+            let refresh = Rc::clone(&refresh);
 
             gtk::glib::idle_add_local_once(move || {
-                visibility.queued.set(false);
+                pending.set(false);
 
-                if let Some(buffer) = weak.upgrade()
-                    && visibility.update(&buffer, false)
-                {
-                    notify();
+                if let Some(buffer) = weak.upgrade() {
+                    refresh(&buffer);
                 }
             });
+        });
+    }
+
+    // Wait until pointer interaction has settled before
+    // changing the visible Markdown layout.
+
+    {
+        let visibility = Rc::clone(&visibility);
+        let notify = Rc::clone(&layout_changed);
+        let pending = Rc::clone(&refresh_pending);
+
+        let pointer_down = Rc::new(Cell::new(false));
+
+        let timer = Rc::new(RefCell::new(None::<gtk::glib::SourceId>));
+
+        let schedule = {
+            let weak = buffer.downgrade();
+            let visibility = Rc::clone(&visibility);
+            let notify = Rc::clone(&notify);
+            let pending = Rc::clone(&pending);
+            let pointer_down = Rc::clone(&pointer_down);
+            let timer = Rc::clone(&timer);
+
+            Rc::new(move || {
+                visibility.queued.set(true);
+
+                // Cancel the previous pending visibility update.
+                if let Some(source) = timer.borrow_mut().take() {
+                    source.remove();
+                }
+
+                // Do not change text visibility during a gesture.
+                if pointer_down.get() {
+                    return;
+                }
+
+                let weak = weak.clone();
+                let visibility = Rc::clone(&visibility);
+                let notify = Rc::clone(&notify);
+                let pending = Rc::clone(&pending);
+                let pointer_down = Rc::clone(&pointer_down);
+                let timer_for_callback = Rc::clone(&timer);
+
+                let source = gtk::glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(120),
+                    move || {
+                        timer_for_callback.borrow_mut().take();
+
+                        if pointer_down.get() {
+                            return;
+                        }
+
+                        visibility.queued.set(false);
+
+                        if !pending.get()
+                            && let Some(buffer) = weak.upgrade()
+                            && visibility.update(&buffer, false)
+                        {
+                            notify();
+                        }
+                    },
+                );
+
+                timer.replace(Some(source));
+            })
+        };
+
+        // Observe native pointer events without consuming them.
+        let events = gtk::EventControllerLegacy::new();
+
+        events.set_propagation_phase(gtk::PropagationPhase::Capture);
+
+        {
+            let pointer_down = Rc::clone(&pointer_down);
+            let visibility = Rc::clone(&visibility);
+            let schedule = Rc::clone(&schedule);
+
+            events.connect_event(move |_, event| {
+                use gtk::gdk::EventType;
+                use gtk::glib::Propagation;
+
+                match event.event_type() {
+                    EventType::ButtonPress | EventType::TouchBegin => {
+                        pointer_down.set(true);
+
+                        if visibility.queued.get() {
+                            schedule();
+                        }
+                    }
+
+                    EventType::ButtonRelease | EventType::TouchEnd | EventType::TouchCancel => {
+                        pointer_down.set(false);
+
+                        if visibility.queued.get() {
+                            schedule();
+                        }
+                    }
+
+                    _ => {}
+                }
+
+                Propagation::Proceed
+            });
+        }
+
+        view.add_controller(events);
+
+        buffer.connect_mark_set(move |_, _, mark| {
+            if matches!(mark.name().as_deref(), Some("insert" | "selection_bound")) {
+                schedule();
+            }
         });
     }
 
@@ -816,10 +1163,13 @@ pub(crate) fn install(
     {
         let buffer = buffer.downgrade();
 
+        let pending = Rc::clone(&refresh_pending);
+
         type_button.connect_toggled(move |button| {
             visibility.typing.set(button.is_active());
 
-            if let Some(buffer) = buffer.upgrade()
+            if !pending.get()
+                && let Some(buffer) = buffer.upgrade()
                 && visibility.update(&buffer, false)
             {
                 layout_changed();
@@ -961,6 +1311,130 @@ mod tests {
         let text = format!("{}- [ ] Task", " ".repeat(100));
 
         assert_eq!(task_depth(&text, text.find("[ ]").unwrap()), MAX_TASK_DEPTH,);
+    }
+
+    #[test]
+    fn recognizes_all_six_heading_levels() {
+        let spans = parse(
+            "# One\n\n## Two\n\n### Three\n\n\
+             #### Four\n\n##### Five\n\n###### Six",
+        );
+
+        let styles: Vec<_> = spans.iter().map(|span| span.style).collect();
+
+        assert_eq!(
+            styles,
+            vec![
+                Style::Heading1,
+                Style::Heading2,
+                Style::Heading3,
+                Style::Heading4,
+                Style::Heading5,
+                Style::Heading6,
+            ],
+        );
+    }
+
+    #[test]
+    fn conceals_extended_heading_markers() {
+        for (style, text, length) in [
+            (Style::Heading4, "#### Detail", 5),
+            (Style::Heading5, "##### Detail", 6),
+            (Style::Heading6, "###### Detail", 7),
+        ] {
+            assert_eq!(
+                marker_ranges(style, text),
+                std::iter::once(0..length).collect::<Vec<_>>(),
+            );
+        }
+    }
+
+    #[test]
+    fn recognizes_blockquotes() {
+        let spans = parse("> Newton's second law");
+
+        assert!(spans.iter().any(|span| span.style == Style::Quote));
+    }
+
+    #[test]
+    fn conceals_simple_quote_prefix() {
+        assert_eq!(
+            marker_ranges(Style::Quote, "> Révision"),
+            std::iter::once(0..2).collect::<Vec<_>>(),
+        );
+
+        assert!(marker_ranges(Style::Quote, "> First\n> Second",).is_empty());
+    }
+
+    #[test]
+    fn task_markers_use_standard_concealment() {
+        let text = "- [ ] Review the course";
+        let spans = parse(text);
+        let offsets = byte_offsets(text);
+
+        let concealed = conceal_ranges(text, &spans, &offsets);
+
+        assert_eq!(concealed.len(), 1);
+        assert_eq!(concealed[0].markers.len(), 1);
+        assert_eq!(concealed[0].markers[0], 0..5);
+    }
+
+    #[test]
+    fn nested_task_conceals_raw_indentation() {
+        let text = "- [ ] Parent\n  - [x] Child";
+        let spans = parse(text);
+        let offsets = byte_offsets(text);
+
+        let concealed = conceal_ranges(text, &spans, &offsets);
+
+        assert_eq!(concealed.len(), 2);
+
+        let child = text.find("  - [x]").unwrap() as i32;
+
+        assert_eq!(concealed[1].markers[0], child..child + 7,);
+    }
+
+    #[test]
+    fn numbered_tasks_preserve_number_markers() {
+        let text = "1. [ ] Review";
+        let spans = parse(text);
+        let offsets = byte_offsets(text);
+
+        let concealed = conceal_ranges(text, &spans, &offsets);
+
+        assert_eq!(concealed.len(), 1);
+        assert_eq!(concealed[0].markers[0], 3..6);
+    }
+
+    #[test]
+    fn hidden_ranges_merge_overlaps() {
+        assert_eq!(
+            merge_hidden_ranges(vec![8..12, 0..3, 2..5, 5..7]),
+            vec![0..7, 8..12],
+        );
+    }
+
+    #[test]
+    fn hidden_ranges_reveal_only_changed_sections() {
+        assert_eq!(
+            subtract_hidden_ranges(&[0..5, 10..15, 20..25], &[0..5, 20..25],),
+            std::iter::once(10..15).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn hidden_ranges_handle_partial_overlaps() {
+        assert_eq!(
+            subtract_hidden_ranges(std::slice::from_ref(&(0..20)), &[3..7, 10..15],),
+            vec![0..3, 7..10, 15..20],
+        );
+    }
+
+    #[test]
+    fn unchanged_hidden_ranges_require_no_operations() {
+        let ranges = vec![0..5, 10..15];
+
+        assert!(subtract_hidden_ranges(&ranges, &ranges,).is_empty());
     }
 
     #[test]

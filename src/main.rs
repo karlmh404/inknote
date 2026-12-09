@@ -1134,7 +1134,7 @@ fn build_ui(app: &gtk::Application) {
 
     buffer.set_enable_undo(false);
 
-    let view = sourceview5::View::with_buffer(&buffer);
+    let view = gtk::TextView::with_buffer(&buffer);
 
     view.set_wrap_mode(gtk::WrapMode::WordChar);
     view.set_top_margin(24);

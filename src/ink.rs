@@ -197,7 +197,7 @@ pub struct InkLayer {
 }
 
 impl InkLayer {
-    pub fn new(scroll: &gtk::ScrolledWindow, view: &sourceview5::View) -> Self {
+    pub fn new(scroll: &gtk::ScrolledWindow, view: &gtk::TextView) -> Self {
         let ink = Rc::new(RefCell::new(Ink::default()));
         let changed = ChangeSignal::default();
         let layout_pending = Rc::new(Cell::new(false));

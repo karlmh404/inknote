@@ -4,6 +4,11 @@ use gtk::prelude::*;
 enum Block {
     Heading1,
     Heading2,
+    Heading3,
+    Heading4,
+    Heading5,
+    Heading6,
+    Quote,
     Bullet,
     Ordered,
     Checklist,
@@ -14,6 +19,11 @@ impl Block {
         match self {
             Self::Heading1 => "# ".into(),
             Self::Heading2 => "## ".into(),
+            Self::Heading3 => "### ".into(),
+            Self::Heading4 => "#### ".into(),
+            Self::Heading5 => "##### ".into(),
+            Self::Heading6 => "###### ".into(),
+            Self::Quote => "> ".into(),
             Self::Bullet => "- ".into(),
             Self::Ordered => format!("{}. ", index + 1),
             Self::Checklist => "- [ ] ".into(),
@@ -27,16 +37,12 @@ enum Format {
     Block(Block),
 }
 
-pub(crate) fn install(
-    workspace: &gtk::Box,
-    view: &sourceview5::View,
-    type_button: &gtk::ToggleButton,
-) {
+pub(crate) fn install(workspace: &gtk::Box, view: &gtk::TextView, type_button: &gtk::ToggleButton) {
     let toolbar = gtk::FlowBox::new();
 
     toolbar.set_selection_mode(gtk::SelectionMode::None);
     toolbar.set_min_children_per_line(1);
-    toolbar.set_max_children_per_line(9);
+    toolbar.set_max_children_per_line(11);
     toolbar.set_column_spacing(4);
     toolbar.set_row_spacing(2);
     toolbar.set_halign(gtk::Align::Center);
@@ -52,6 +58,7 @@ pub(crate) fn install(
         ("1.", "Numbered list", Format::Block(Block::Ordered)),
         ("☐", "Checklist", Format::Block(Block::Checklist)),
         ("&lt;/&gt;", "Inline code", Format::Inline("`")),
+        ("❝", "Blockquote", Format::Block(Block::Quote)),
     ];
 
     for (symbol, description, format) in controls {
@@ -95,6 +102,58 @@ pub(crate) fn install(
 
         toolbar.insert(&button, -1);
     }
+
+    let headings = gtk::MenuButton::new();
+
+    headings.set_label("H3–6");
+    headings.set_size_request(60, 44);
+    headings.set_focus_on_click(false);
+    headings.set_tooltip_text(Some("More heading levels"));
+    headings.add_css_class("ink-format");
+
+    let popup = gtk::Popover::new();
+    let choices = gtk::Box::new(gtk::Orientation::Vertical, 4);
+
+    choices.set_margin_top(6);
+    choices.set_margin_bottom(6);
+    choices.set_margin_start(6);
+    choices.set_margin_end(6);
+
+    for (label, block) in [
+        ("H3 — Subsection", Block::Heading3),
+        ("H4 — Subheading", Block::Heading4),
+        ("H5 — Minor heading", Block::Heading5),
+        ("H6 — Small heading", Block::Heading6),
+    ] {
+        let button = gtk::Button::with_label(label);
+
+        button.set_size_request(150, 44);
+        button.set_focus_on_click(false);
+        button.add_css_class("flat");
+
+        let weak_view = view.downgrade();
+        let weak_popup = popup.downgrade();
+
+        button.connect_clicked(move |_| {
+            if let Some(popup) = weak_popup.upgrade() {
+                popup.popdown();
+            }
+
+            if let Some(view) = weak_view.upgrade()
+                && view.is_editable()
+            {
+                format_lines(&view.buffer(), block);
+                view.grab_focus();
+            }
+        });
+
+        choices.append(&button);
+    }
+
+    popup.set_child(Some(&choices));
+    headings.set_popover(Some(&popup));
+
+    toolbar.insert(&headings, 2);
 
     toolbar.set_visible(type_button.is_active());
 
@@ -186,7 +245,7 @@ fn literal_markdown(text: &str, position: usize) -> bool {
         })
 }
 
-fn continue_list(view: &sourceview5::View) -> bool {
+fn continue_list(view: &gtk::TextView) -> bool {
     if !view.is_editable() {
         return false;
     }
@@ -263,7 +322,7 @@ fn continue_list(view: &sourceview5::View) -> bool {
     true
 }
 
-fn install_list_continuation(view: &sourceview5::View) {
+fn install_list_continuation(view: &gtk::TextView) {
     use gtk::gdk::{Key, ModifierType};
     use gtk::glib::Propagation;
 
@@ -336,7 +395,7 @@ fn wrap_selection(buffer: &gtk::TextBuffer, marker: &str) {
 fn prefix_length(text: &str) -> usize {
     for prefix in [
         "- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "* [x] ", "* [X] ", "+ [ ] ", "+ [x] ", "+ [X] ",
-        "###### ", "##### ", "#### ", "### ", "## ", "# ", "- ", "* ", "+ ",
+        "###### ", "##### ", "#### ", "### ", "## ", "# ", "> ", "- ", "* ", "+ ",
     ] {
         if text.starts_with(prefix) {
             return prefix.len();
@@ -479,6 +538,20 @@ mod tests {
 
         assert!(!literal_markdown("- example", 0));
         assert!(literal_markdown("- - -", 0));
+    }
+
+    #[test]
+    fn generates_extended_heading_prefixes() {
+        assert_eq!(Block::Heading3.prefix(0), "### ");
+        assert_eq!(Block::Heading4.prefix(0), "#### ");
+        assert_eq!(Block::Heading5.prefix(0), "##### ");
+        assert_eq!(Block::Heading6.prefix(0), "###### ");
+    }
+
+    #[test]
+    fn supports_quote_formatting() {
+        assert_eq!(Block::Quote.prefix(0), "> ");
+        assert_eq!(prefix_length("> Quoted text"), 2);
     }
 
     #[test]
